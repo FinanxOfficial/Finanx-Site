@@ -3,10 +3,14 @@
  * Static JSON snapshots (built by the yfinance pipeline) in, typed arrays out.
  */
 
+import { readForecast, writeForecast, isReusable, TTL_MS, DRIFT_LIMIT } from './cache.js';
+
 const DATA = 'data/';
 const historyCache = new Map();
 const analysisCache = new Map();
+const inflight = new Map();
 let version = '0';
+export const FORECAST_TIMEOUT = 7000;
 
 export async function fetchJSON(path, { bust = false } = {}) {
   const url = `${path}${bust ? `${path.includes('?') ? '&' : '?'}v=${version}` : ''}`;
@@ -83,32 +87,84 @@ async function analyzeOnMainThread(bars, fundamentals, prior) {
   return analyze(bars, fundamentals, prior);
 }
 
-export async function analyzeSymbol(symbol, fundamentals, prior = null) {
-  if (analysisCache.has(symbol)) return analysisCache.get(symbol);
-  const bars = await loadHistory(symbol);
-  let result;
+function withTimeout(promise, ms, label = 'timeout') {
+  let timer;
+  const guard = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(label)), ms);
+  });
+  return Promise.race([promise, guard]).finally(() => clearTimeout(timer));
+}
+
+function compute(bars, fundamentals, prior) {
   const w = getWorker();
-  if (w && !workerBroken) {
-    try {
-      result = await new Promise((resolve, reject) => {
-        const id = ++seq;
-        pending.set(id, { resolve, reject });
-        w.postMessage({ id, symbol, bars, fundamentals: fundamentals || null, prior: prior || null });
-        setTimeout(() => {
-          if (pending.has(id)) {
-            pending.delete(id);
-            reject(new Error('timeout'));
-          }
-        }, 15000);
-      });
-    } catch {
-      result = await analyzeOnMainThread(bars, fundamentals, prior);
+  if (!w || workerBroken) return analyzeOnMainThread(bars, fundamentals, prior);
+  return new Promise((resolve, reject) => {
+    const id = ++seq;
+    pending.set(id, { resolve, reject });
+    w.postMessage({ id, symbol: bars.symbol, bars, fundamentals: fundamentals || null, prior: prior || null });
+    setTimeout(() => {
+      if (pending.has(id)) {
+        pending.delete(id);
+        reject(new Error('timeout'));
+      }
+    }, FORECAST_TIMEOUT);
+  }).catch(() => analyzeOnMainThread(bars, fundamentals, prior));
+}
+
+/**
+ * Forecaster entry point.
+ *
+ * Order of preference: the in-memory result, then the on-device store, then a
+ * fresh fit. Every path is bounded by `timeout` so one slow ticker can never
+ * wedge the background engine. `price` is the live quote used to decide
+ * whether a stored forecast has drifted too far to trust.
+ */
+export async function analyzeSymbol(symbol, fundamentals, prior = null, options = {}) {
+  const { price = null, fresh = false, timeout = FORECAST_TIMEOUT } = options;
+  if (!fresh && analysisCache.has(symbol)) return analysisCache.get(symbol);
+
+  if (!fresh) {
+    const entry = await readForecast(symbol).catch(() => null);
+    if (entry && isReusable(entry, price)) {
+      analysisCache.set(symbol, entry.result);
+      return entry.result;
     }
-  } else {
-    result = await analyzeOnMainThread(bars, fundamentals, prior);
   }
-  if (result) analysisCache.set(symbol, result);
-  return result;
+
+  if (inflight.has(symbol)) return inflight.get(symbol);
+
+  const job = (async () => {
+    const bars = await withTimeout(loadHistory(symbol), timeout, 'history timeout');
+    const result = await withTimeout(compute(bars, fundamentals, prior), timeout);
+    if (result) {
+      analysisCache.set(symbol, result);
+      writeForecast(symbol, result, price).catch(() => {});
+    }
+    return result;
+  })().finally(() => inflight.delete(symbol));
+
+  inflight.set(symbol, job);
+  return job;
+}
+
+/**
+ * Warm the in-memory map from the on-device store so opening the site shows
+ * yesterday's forecasts instantly, before any network or model work happens.
+ */
+export async function hydrateAnalyses(limit = 400) {
+  let rows = [];
+  try {
+    const { listForecasts } = await import('./cache.js');
+    rows = await listForecasts();
+  } catch { return 0; }
+  const usable = rows
+    .filter((row) => row && row.result && isReusable(row, null))
+    .sort((a, b) => b.savedAt - a.savedAt)
+    .slice(0, limit);
+  for (const row of usable) {
+    if (!analysisCache.has(row.symbol)) analysisCache.set(row.symbol, row.result);
+  }
+  return usable.length;
 }
 
 export function cachedAnalysis(symbol) {
@@ -123,6 +179,8 @@ export function resetCaches() {
   historyCache.clear();
   analysisCache.clear();
 }
+
+export { TTL_MS, DRIFT_LIMIT };
 
 /**
  * Score every symbol, streaming results as they land.

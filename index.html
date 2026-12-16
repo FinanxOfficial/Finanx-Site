@@ -6,7 +6,7 @@
 <title>Finanx — ML market intelligence</title>
 <meta name="description" content="Hybrid machine-learning stock forecasting, screening and market intelligence. Live data from yfinance, models that run on your device." />
 <meta name="theme-color" content="#0A0B0D" />
-<meta name="color-scheme" content="dark" />
+<meta name="color-scheme" content="dark light" />
 <link rel="manifest" href="manifest.webmanifest" />
 <link rel="icon" href="assets/icons/favicon.svg" type="image/svg+xml" />
 <link rel="apple-touch-icon" href="assets/icons/icon-192.png" />
@@ -22,6 +22,17 @@
 <link href="https://api.fontshare.com/v2/css?f[]=cabinet-grotesk@700,800&f[]=satoshi@400,500,700&display=swap" rel="stylesheet" />
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
 <link rel="stylesheet" href="assets/css/style.css" />
+<script>
+  /* Apply the saved theme before first paint so the page never flashes. */
+  (function () {
+    try {
+      var saved = localStorage.getItem('finanx.theme');
+      var dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      var theme = saved === 'light' || saved === 'dark' ? saved : (dark ? 'dark' : 'light');
+      document.documentElement.setAttribute('data-theme', theme);
+    } catch (error) { /* private mode */ }
+  })();
+</script>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -93,6 +104,10 @@
           <span class="pulse-dot" aria-hidden="true"></span>
           <span id="live-text"><span id="live-session">Session</span><span id="live-time"></span></span>
         </div>
+        <button class="icon-btn theme-toggle" id="theme-toggle" aria-label="Switch colour theme" data-testid="button-theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></svg>
+        </button>
         <button class="icon-btn" id="refresh-btn" aria-label="Refresh data" data-testid="button-refresh">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 4v5h-5"/></svg>
         </button>

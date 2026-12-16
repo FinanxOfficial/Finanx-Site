@@ -15,7 +15,46 @@ const PALETTE = {
   down: '#ff6b7e',
   vol: 'rgba(154, 163, 176, 0.28)',
   crosshair: 'rgba(255,255,255,0.28)',
+  upVol: 'rgba(67,211,158,0.22)',
+  downVol: 'rgba(255,107,126,0.22)',
+  upBody: 'rgba(67,211,158,0.75)',
+  downBody: 'rgba(255,107,126,0.75)',
+  rule: 'rgba(255,255,255,0.12)',
+  forecastText: 'rgba(245,184,61,0.75)',
+  areaTop: 'rgba(233,235,238,0.13)',
+  areaBottom: 'rgba(233,235,238,0)',
+  gaugeTrack: 'rgba(255,255,255,0.07)',
 };
+
+/**
+ * Re-read the palette from CSS custom properties. Called on boot and whenever
+ * the colour theme changes so charts match the surrounding surface.
+ */
+export function refreshPalette() {
+  const alpha = (name, fallback) => cssVar(name, fallback);
+  PALETTE.grid = cssVar('--grid-line', PALETTE.grid);
+  PALETTE.axis = cssVar('--text-faint', PALETTE.axis);
+  PALETTE.price = cssVar('--text', PALETTE.price);
+  PALETTE.priceSoft = cssVar('--border', PALETTE.priceSoft);
+  PALETTE.forecast = cssVar('--primary', PALETTE.forecast);
+  PALETTE.cone = cssVar('--primary-soft', PALETTE.cone);
+  PALETTE.coneLine = cssVar('--primary-line', PALETTE.coneLine);
+  PALETTE.up = cssVar('--up', PALETTE.up);
+  PALETTE.down = cssVar('--down', PALETTE.down);
+  PALETTE.vol = alpha('--vol-bar', PALETTE.vol);
+  PALETTE.crosshair = alpha('--crosshair', PALETTE.crosshair);
+  PALETTE.rule = alpha('--rule-line', PALETTE.rule);
+  PALETTE.gaugeTrack = cssVar('--grid-line', PALETTE.gaugeTrack);
+  const light = document.documentElement.getAttribute('data-theme') === 'light';
+  PALETTE.upVol = light ? 'rgba(15,122,86,0.20)' : 'rgba(67,211,158,0.22)';
+  PALETTE.downVol = light ? 'rgba(192,47,71,0.18)' : 'rgba(255,107,126,0.22)';
+  PALETTE.upBody = light ? 'rgba(15,122,86,0.7)' : 'rgba(67,211,158,0.75)';
+  PALETTE.downBody = light ? 'rgba(192,47,71,0.7)' : 'rgba(255,107,126,0.75)';
+  PALETTE.forecastText = light ? 'rgba(168,106,6,0.85)' : 'rgba(245,184,61,0.75)';
+  PALETTE.areaTop = light ? 'rgba(16,20,26,0.10)' : 'rgba(233,235,238,0.13)';
+  PALETTE.areaBottom = light ? 'rgba(16,20,26,0)' : 'rgba(233,235,238,0)';
+  return PALETTE;
+}
 
 const FONT = '11px "JetBrains Mono", ui-monospace, monospace';
 const FONT_SM = '10px "JetBrains Mono", ui-monospace, monospace';
@@ -160,7 +199,7 @@ export function createChart(container, config) {
       const v = config.data.volume[i];
       const hh = g.maxVol ? (v / g.maxVol) * g.volH : 0;
       const up = config.data.close[i] >= (config.data.close[i - 1] || config.data.close[i]);
-      ctx.fillStyle = up ? 'rgba(67,211,158,0.22)' : 'rgba(255,107,126,0.22)';
+      ctx.fillStyle = up ? PALETTE.upVol : PALETTE.downVol;
       const xx = g.x.fn(i) - barW / 2;
       ctx.fillRect(xx, base - hh, barW, hh);
     }
@@ -175,7 +214,7 @@ export function createChart(container, config) {
       const o = data.open[i], c = data.close[i], h = data.high[i], l = data.low[i];
       const up = c >= o;
       ctx.strokeStyle = up ? PALETTE.up : PALETTE.down;
-      ctx.fillStyle = up ? 'rgba(67,211,158,0.75)' : 'rgba(255,107,126,0.75)';
+      ctx.fillStyle = up ? PALETTE.upBody : PALETTE.downBody;
       const xx = g.x.fn(i);
       ctx.beginPath();
       ctx.moveTo(xx, g.y.fn(h));
@@ -247,7 +286,7 @@ export function createChart(container, config) {
 
     // Divider + label
     const xd = xAt(0);
-    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.strokeStyle = PALETTE.rule;
     ctx.setLineDash([2, 4]);
     ctx.beginPath();
     ctx.moveTo(xd, g.padT);
@@ -255,7 +294,7 @@ export function createChart(container, config) {
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.font = FONT_SM;
-    ctx.fillStyle = 'rgba(245,184,61,0.75)';
+    ctx.fillStyle = PALETTE.forecastText;
     ctx.textAlign = 'left';
     ctx.fillText('FORECAST', Math.min(xd + 6, g.w - g.padR - 58), g.padT + 10);
     ctx.restore();
@@ -275,8 +314,8 @@ export function createChart(container, config) {
     // Area
     ctx.save();
     const grad = ctx.createLinearGradient(0, g.padT, 0, g.padT + g.plotH);
-    grad.addColorStop(0, 'rgba(233,235,238,0.13)');
-    grad.addColorStop(1, 'rgba(233,235,238,0)');
+    grad.addColorStop(0, PALETTE.areaTop);
+    grad.addColorStop(1, PALETTE.areaBottom);
     ctx.beginPath();
     ctx.moveTo(xFn(0), g.padT + g.plotH);
     let started = false;
@@ -363,7 +402,7 @@ export function createChart(container, config) {
       ctx.beginPath();
       ctx.moveTo(g.padL, py);
       ctx.lineTo(g.w - g.padR + 6, py);
-      ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+      ctx.strokeStyle = PALETTE.rule;
       ctx.stroke();
     }
     ctx.restore();
@@ -497,9 +536,9 @@ export function gaugeSvg(value, { size = 128, label = 'Score' } = {}) {
   const cx = 64, cy = 64;
   const circumference = 2 * Math.PI * r;
   const pct = Math.max(0, Math.min(100, value)) / 100;
-  const color = value >= 58 ? PALETTE.up : value <= 42 ? PALETTE.down : '#f5b83d';
+  const color = value >= 58 ? PALETTE.up : value <= 42 ? PALETTE.down : PALETTE.forecast;
   return `<svg viewBox="0 0 128 128" aria-hidden="true">
-    <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="rgba(255,255,255,0.07)" stroke-width="7"/>
+    <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${PALETTE.gaugeTrack}" stroke-width="7"/>
     <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${color}" stroke-width="7"
       stroke-linecap="round" stroke-dasharray="${(circumference * pct).toFixed(2)} ${circumference.toFixed(2)}"
       style="transition: stroke-dasharray 800ms cubic-bezier(.16,1,.3,1)"/>

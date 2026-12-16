@@ -5,9 +5,11 @@ import {
 } from './ui.js';
 import {
   loadIndex, loadFundamentals, loadStatus, loadHistory, analyzeSymbol, cachedAnalysis,
-  getHistory, scanUniverse, resetCaches,
+  getHistory, scanUniverse, resetCaches, hydrateAnalyses,
 } from './api.js';
-import { createChart, sparkline, gaugeSvg } from './charts.js';
+import { createChart, sparkline, gaugeSvg, refreshPalette } from './charts.js';
+import { patch } from './patch.js';
+import { pruneForecasts } from './cache.js';
 import engine from './engine.js';
 
 const state = {
@@ -31,6 +33,7 @@ const state = {
 
 async function boot() {
   try {
+    refreshPalette();
     const [index, fundamentals] = await Promise.all([loadIndex(), loadFundamentals()]);
     state.index = index;
     state.fundamentals = fundamentals;
@@ -39,6 +42,15 @@ async function boot() {
     startEngine();
     render();
     updateLiveMeta();
+    // Warm the board from the on-device forecast store while the network
+    // wakes up, so a returning visitor sees last session's analysis at once.
+    pruneForecasts().catch(() => {});
+    hydrateAnalyses().then((count) => {
+      if (count > 0) {
+        debouncedStreamRefresh();
+        updateScanUI();
+      }
+    });
     startPolling();
     registerServiceWorker();
   } catch (error) {
@@ -54,10 +66,36 @@ async function boot() {
   }
 }
 
+/* Symbols the pipeline has published beyond the current index. The engine asks
+   for them two hundred at a time once it has worked through what it knows. */
+let candidatePool = null;
+async function nextCandidates(limit) {
+  if (candidatePool === null) {
+    try {
+      const res = await fetch('data/candidates.json', { cache: 'no-store' });
+      if (!res.ok) {
+        candidatePool = [];
+        return [];
+      }
+      const doc = await res.json();
+      const known = new Set((state.index?.stocks || []).map((s) => s.symbol));
+      candidatePool = (Array.isArray(doc.symbols) ? doc.symbols : []).filter((sym) => !known.has(sym));
+    } catch {
+      candidatePool = [];
+    }
+  }
+  return candidatePool.splice(0, limit);
+}
+
 function startEngine() {
   engine.configure({
     symbols: () => (state.index ? state.index.stocks.map((s) => s.symbol) : []),
     fundamentals: () => state.fundamentals,
+    priceOf: (symbol) => {
+      const row = stock(symbol);
+      return row && Number.isFinite(row.price) ? row.price : null;
+    },
+    candidates: nextCandidates,
   });
   engine.subscribe((type, payload) => {
     if (type === 'status') { updateScanUI(); return; }
@@ -82,6 +120,17 @@ function startEngine() {
     }
   });
   engine.start();
+  // Offline the caches are the product: stop burning requests, keep the board.
+  if (!navigator.onLine) engine.pause(true);
+  window.addEventListener('offline', () => {
+    engine.pause(true);
+    updateScanUI();
+    toast('Offline — showing saved forecasts', 'default');
+  });
+  window.addEventListener('online', () => {
+    engine.pause(false);
+    updateScanUI();
+  });
   // A user's own names should never wait behind an alphabet of 600 others.
   [...state.watch].reverse().forEach((symbol) => engine.boost(symbol));
   updateScanUI();
@@ -106,6 +155,17 @@ function streamScheduler(fn, ms = 300) {
       fn();
     }, ms - (now - last));
   };
+}
+
+/* Ranked lists may only reshuffle on a slow beat, so streaming forecasts
+   update numbers in place without the screen jumping around. */
+const reorderClock = new Map();
+function allowReorder(key, ms) {
+  const now = Date.now();
+  const last = reorderClock.get(key) || 0;
+  if (now - last < ms) return false;
+  reorderClock.set(key, now);
+  return true;
 }
 
 const debouncedStreamRefresh = streamScheduler(() => {
@@ -294,6 +354,8 @@ function toggleWatch(symbol) {
 
 function bindStars() {
   $$('[data-star]').forEach((btn) => {
+    if (btn.dataset.bound === '1') return;
+    btn.dataset.bound = '1';
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -502,8 +564,7 @@ function topPicksHtml() {
 }
 
 function refreshMarketLists() {
-  const picks = $('#ml-picks');
-  if (picks) picks.innerHTML = topPicksHtml();
+  patch($('#ml-picks'), topPicksHtml(), { reorder: allowReorder('picks', 15000) });
 }
 
 /* ------------------------------------------------------------------ */
@@ -616,7 +677,7 @@ function refreshScreenerRows() {
   if (!body) return;
   const { rows } = screenerRows();
   const count = $('#screen-count');
-  if (count) count.textContent = `${rows.length} of ${state.index.stocks.length}`;
+  if (count) count.textContent = `${fmtNumber(rows.length)} match${rows.length === 1 ? '' : 'es'}`;
   const limit = Number.isFinite(state.screener.limit) ? state.screener.limit : rows.length;
   const visible = rows.slice(0, limit);
   const moreWrap = $('#screen-more-wrap');
@@ -625,7 +686,7 @@ function refreshScreenerRows() {
     moreWrap.hidden = rows.length <= limit;
     moreBtn.textContent = `Show all ${fmtNumber(rows.length)} results`;
   }
-  body.innerHTML = visible.map(({ s, a }) => `
+  patch(body, visible.map(({ s, a }) => `
     <tr data-row="${esc(s.symbol)}">
       <td>
         <a class="row-link" href="#/stock/${esc(s.symbol)}">
@@ -647,7 +708,7 @@ function refreshScreenerRows() {
       <td>${a ? `${Math.round(a.confidence)}%` : '<span class="flat">—</span>'}</td>
       <td class="${pctClass(s.ret1y)}">${fmtPct(s.ret1y, 1)}</td>
       <td class="spark-cell">${sparkline(s.spark, { width: 88, height: 26 })}</td>
-    </tr>`).join('') || `<tr><td colspan="10"><div class="table-empty">No tickers match those filters.</div></td></tr>`;
+    </tr>`).join('') || `<tr><td colspan="10"><div class="table-empty">No tickers match those filters.</div></td></tr>`, { reorder: allowReorder('screener', 20000) });
 }
 
 /* ------------------------------------------------------------------ */
@@ -792,10 +853,10 @@ function backtestStatsHtml(a) {
 function refreshForecastPanels() {
   const symbol = forecastSymbol();
   const a = analysis(symbol);
-  const hz = $('#fc-horizons'); if (hz) hz.innerHTML = horizonHtml(a);
-  const md = $('#fc-models'); if (md) md.innerHTML = modelsHtml(a);
-  const dr = $('#fc-drivers'); if (dr) dr.innerHTML = driversHtml(a);
-  const bt = $('#fc-backtest-stats'); if (bt) bt.innerHTML = backtestStatsHtml(a);
+  patch($('#fc-horizons'), horizonHtml(a));
+  patch($('#fc-models'), modelsHtml(a));
+  patch($('#fc-drivers'), driversHtml(a));
+  patch($('#fc-backtest-stats'), backtestStatsHtml(a));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1090,7 +1151,7 @@ function refreshWatchlist() {
   const el = $('#watch-content');
   if (!el) return;
   const symbols = [...state.watch].filter((s) => stock(s));
-  el.innerHTML = watchContent(symbols);
+  patch(el, watchContent(symbols));
   bindStars();
 }
 
@@ -1596,6 +1657,43 @@ function registerServiceWorker() {
   });
 }
 
+/* ------------------------------------------------------------------ */
+/* Theme                                                              */
+/* ------------------------------------------------------------------ */
+
+const THEME_META = { dark: '#0A0B0D', light: '#F5F6F8' };
+
+function currentTheme() {
+  return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+}
+
+function syncThemeChrome(theme = currentTheme()) {
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', THEME_META[theme]);
+  $('#theme-toggle')?.setAttribute('aria-pressed', String(theme === 'light'));
+}
+
+function applyTheme(theme, { persist = true } = {}) {
+  const next = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', next);
+  syncThemeChrome(next);
+  if (persist) {
+    try { localStorage.setItem('finanx.theme', next); } catch { /* private mode */ }
+  }
+  refreshPalette();
+  render();
+}
+
+function bindTheme() {
+  syncThemeChrome();
+  const btn = $('#theme-toggle');
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    const next = currentTheme() === 'light' ? 'dark' : 'light';
+    applyTheme(next);
+    toast(next === 'light' ? 'Light mode' : 'Dark mode');
+  });
+}
+
 function bindChrome() {
   $('#refresh-btn')?.addEventListener('click', async (e) => {
     const btn = e.currentTarget;
@@ -1619,6 +1717,7 @@ function bindChrome() {
     }
   });
 
+  bindTheme();
   bindSearch();
   bindInstall();
 }

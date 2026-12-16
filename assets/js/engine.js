@@ -1,31 +1,37 @@
 /**
  * Continuous forecasting engine.
  *
- * The scanner should not stop when the first pass ends. This module keeps a
- * rolling queue over the whole universe while the site is open: it forecasts
- * whatever is stalest, re-ranks the market whenever enough new results land,
- * and carries each symbol's calibration forward so the next forecast starts
- * from what the model already learned.
+ * The scanner never stops while the site is open. It walks the universe in
+ * batches of two hundred, always taking the stalest names first, and re-ranks
+ * the market whenever enough new results land.
  *
- * Design notes:
- *  - Two forecasts at a time. Enough to keep the worker warm without making
- *    the device feel busy or starving the page of network.
- *  - Pauses when the tab is hidden, resumes on visibility, so a background tab
- *    never burns battery for a dashboard nobody is looking at.
- *  - Results live in memory; adaptive state is persisted best-effort so the
- *    learning survives a reload.
+ * Rules that keep it honest on a real device:
+ *  - Every forecast runs under a hard timeout, so one slow ticker cannot wedge
+ *    the queue.
+ *  - A forecast is cached for twelve hours and reused until then, which makes
+ *    reopening the site instant and makes an installed PWA work offline.
+ *  - If the live price has moved far enough from the price the cached forecast
+ *    was built on, that forecast is thrown away and the name is re-queued.
  */
 
 import { analyzeSymbol } from './api.js';
 import { store } from './ui.js';
+import { DRIFT_LIMIT } from './cache.js';
 
 const ADAPTIVE_KEY = 'finanx.adaptive';
-const RANK_INTERVAL = 6000;      // ms between ranking passes
-const IDLE_WAIT = 1400;          // ms to wait when the queue is empty
-const REVISIT_AFTER = 8 * 60_000; // re-forecast a symbol after 8 minutes
+const RANK_INTERVAL = 6000;       // ms between ranking passes
+const IDLE_WAIT = 1400;           // ms to wait when the queue is empty
+const BATCH_SIZE = 200;           // names pulled per discovery batch
+const FORECAST_TIMEOUT = 7000;    // hard ceiling for a single forecast
+const TTL_MS = 12 * 60 * 60 * 1000; // a forecast expires after 12 hours
+const RETRY_BASE = 20000;         // first retry after a failed forecast
+const PARK_AFTER = 3;             // failures before a name is parked for an hour
+const DRIFT_SWEEP = 90_000;       // how often to re-check prices against forecasts
 
 let symbolsFn = () => [];
+let candidatesFn = async () => [];
 let fundamentalsFn = () => ({});
+let priceFn = () => null;
 let running = false;
 let paused = false;
 let version = null;
@@ -34,15 +40,23 @@ const queue = [];
 const boosted = new Set();
 const results = new Map();
 const lastRun = new Map();
+const failures = new Map();
 const listeners = new Set();
 const adaptive = new Map();
+const extra = new Set();
+const forced = new Set();
 
 let ranks = [];
 let lastRankAt = 0;
 let rankDirty = false;
-let scannedCount = 0;
 let startedAt = 0;
 let forecasts = 0;
+let timeouts = 0;
+let driftReindex = 0;
+let batchIndex = 1;
+let lastDriftSweep = 0;
+let candidatesExhausted = false;
+let lastError = '';
 
 /* ---------------- adaptive state ---------------- */
 
@@ -67,7 +81,6 @@ function saveAdaptive(symbol, result) {
     seen: Date.now(),
   });
   if (adaptive.size > 240) {
-    // Keep the most recently refreshed symbols; a smaller map still persists.
     const keep = [...adaptive.entries()].sort((x, y) => (y[1].seen || 0) - (x[1].seen || 0)).slice(0, 200);
     adaptive.clear();
     for (const entry of keep) adaptive.set(entry[0], entry[1]);
@@ -99,35 +112,120 @@ function emit(type, payload) {
 
 /* ---------------- scheduling ---------------- */
 
+function universe() {
+  const base = symbolsFn();
+  if (!extra.size) return base;
+  return base.concat([...extra].filter((sym) => !base.includes(sym)));
+}
+
 function priorityOf(symbol) {
   if (boosted.has(symbol)) return -1;
   const seen = lastRun.get(symbol);
   return seen ? seen : 0;
 }
 
+function parked(symbol) {
+  const fail = failures.get(symbol);
+  return Boolean(fail && fail.nextAt && Date.now() < fail.nextAt);
+}
+
+/** Pick the next batch: the stalest two hundred names that are due a forecast. */
 function rebuildQueue() {
-  const universe = symbolsFn();
-  queue.length = 0;
-  const pending = universe.filter((sym) => lastRun.get(sym) !== undefined ? Date.now() - lastRun.get(sym) > REVISIT_AFTER : true);
-  const source = pending.length ? pending : universe;
+  const names = universe();
+  const due = [];
+  for (const sym of names) {
+    if (parked(sym)) continue;
+    const seen = lastRun.get(sym);
+    if (seen === undefined || Date.now() - seen > TTL_MS) due.push(sym);
+  }
+  const source = due.length ? due : names.filter((sym) => !parked(sym));
   source.sort((a, b) => priorityOf(a) - priorityOf(b));
-  queue.push(...source);
+  queue.length = 0;
+  queue.push(...source.slice(0, BATCH_SIZE));
   emit('status');
+}
+
+/** Ask the app for more candidate symbols once the known pool is exhausted. */
+async function pullCandidates() {
+  if (candidatesExhausted || typeof candidatesFn !== 'function') return;
+  try {
+    const fresh = await candidatesFn(BATCH_SIZE);
+    if (!Array.isArray(fresh) || !fresh.length) {
+      candidatesExhausted = true;
+      return;
+    }
+    let added = 0;
+    for (const sym of fresh) {
+      if (typeof sym !== 'string') continue;
+      if (extra.has(sym)) continue;
+      extra.add(sym);
+      added += 1;
+    }
+    if (added) {
+      batchIndex += 1;
+      emit('status');
+    }
+  } catch {
+    candidatesExhausted = true;
+  }
+}
+
+/** Drop cached forecasts whose underlying price has moved too far. */
+function sweepDrift() {
+  const now = Date.now();
+  if (now - lastDriftSweep < DRIFT_SWEEP) return;
+  lastDriftSweep = now;
+  let reindexed = 0;
+  for (const [symbol, result] of results) {
+    const price = priceFn(symbol);
+    const base = result && Number.isFinite(result.quotePriceAt) ? result.quotePriceAt : null;
+    if (!Number.isFinite(price) || !Number.isFinite(base) || base <= 0) continue;
+    if (Math.abs(price / base - 1) <= DRIFT_LIMIT) continue;
+    const fail = failures.get(symbol) || { count: 0 };
+    const count = fail.count + 1;
+    // A market that keeps moving is not broken; stop chasing it for a while.
+    failures.set(symbol, { count, nextAt: count >= PARK_AFTER ? now + 30 * 60 * 1000 : 0 });
+    results.delete(symbol);
+    lastRun.delete(symbol);
+    reindexed += 1;
+    if (count < PARK_AFTER) queue.unshift(symbol);
+  }
+  if (reindexed) {
+    driftReindex += reindexed;
+    rankDirty = true;
+    emit('status');
+  }
 }
 
 async function runOne(symbol) {
   inFlight++;
+  const price = priceFn(symbol);
   try {
-    const result = await analyzeSymbol(symbol, fundamentalsFn()[symbol] || null, adaptive.get(symbol) || null);
+    const result = await analyzeSymbol(
+      symbol,
+      fundamentalsFn()[symbol] || null,
+      adaptive.get(symbol) || null,
+      { price, timeout: FORECAST_TIMEOUT, fresh: forced.has(symbol) },
+    );
+    forced.delete(symbol);
     if (result) {
-      results.set(symbol, result);
+      const priced = Number.isFinite(price) ? { ...result, quotePriceAt: price } : result;
+      results.set(symbol, priced);
       lastRun.set(symbol, Date.now());
+      failures.delete(symbol);
       forecasts++;
       saveAdaptive(symbol, result);
-      emit('result', { symbol, result });
+      emit('result', { symbol, result: priced });
       rankDirty = true;
     }
-  } catch {
+  } catch (error) {
+    const message = error && error.message ? error.message : 'failed';
+    lastError = message;
+    if (message === 'timeout' || message === 'history timeout') timeouts++;
+    const prev = failures.get(symbol) || { count: 0 };
+    const count = prev.count + 1;
+    const wait = count >= PARK_AFTER ? 60 * 60 * 1000 : RETRY_BASE * 2 ** (count - 1);
+    failures.set(symbol, { count, nextAt: Date.now() + wait });
     lastRun.set(symbol, Date.now());
   } finally {
     inFlight--;
@@ -163,16 +261,23 @@ async function loop() {
       await wait(1200);
       continue;
     }
+    sweepDrift();
     if (!queue.length) {
-      const fresh = symbolsFn().some((sym) => !lastRun.has(sym) || Date.now() - lastRun.get(sym) > REVISIT_AFTER);
-      if (fresh) { rebuildQueue(); continue; }
+      const names = universe();
+      const fresh = names.some((sym) => !parked(sym) && (!lastRun.has(sym) || Date.now() - lastRun.get(sym) > TTL_MS));
+      if (fresh) {
+        rebuildQueue();
+      } else {
+        await pullCandidates();
+        const pulled = extra.size > 0 && [...extra].some((sym) => !lastRun.has(sym));
+        if (pulled) rebuildQueue();
+      }
       maybeRank();
       await wait(IDLE_WAIT);
       continue;
     }
     const batch = queue.splice(0, Math.min(2, queue.length));
     await Promise.all(batch.map(runOne));
-    scannedCount = results.size;
     maybeRank();
     emit('status');
     await wait(24);
@@ -188,11 +293,13 @@ function wait(ms) {
 export const engine = {
   subscribe,
 
-  configure({ symbols, fundamentals }) {
+  configure({ symbols, fundamentals, priceOf, candidates }) {
     if (typeof symbols === 'function') symbolsFn = symbols;
     else if (Array.isArray(symbols)) symbolsFn = () => symbols;
     if (typeof fundamentals === 'function') fundamentalsFn = fundamentals;
     else if (fundamentals) fundamentalsFn = () => fundamentals;
+    if (typeof priceOf === 'function') priceFn = priceOf;
+    if (typeof candidates === 'function') { candidatesFn = candidates; candidatesExhausted = false; }
   },
 
   start() {
@@ -200,6 +307,7 @@ export const engine = {
     loadAdaptive();
     running = true;
     startedAt = Date.now();
+    lastDriftSweep = 0;
     rebuildQueue();
     loop();
     emit('status');
@@ -224,9 +332,12 @@ export const engine = {
     emit('status');
   },
 
-  /** Force a recompute of one symbol, bypassing the revisit cooldown. */
+  /** Force a recompute of one symbol, bypassing the cache and the cooldown. */
   async refresh(symbol) {
     lastRun.delete(symbol);
+    failures.delete(symbol);
+    results.delete(symbol);
+    forced.add(symbol);
     queue.unshift(symbol);
     emit('status');
   },
@@ -241,6 +352,9 @@ export const engine = {
     lastRankAt = 0;
     rankDirty = false;
     forecasts = 0;
+    timeouts = 0;
+    failures.clear();
+    batchIndex = 1;
     rebuildQueue();
     emit('status');
   },
@@ -258,12 +372,12 @@ export const engine = {
   },
 
   status() {
-    const universe = symbolsFn().length;
+    const names = universe();
     const elapsed = Math.max(1, (Date.now() - startedAt) / 1000);
     return {
       running,
       paused,
-      universe,
+      universe: names.length,
       scanned: results.size,
       queued: queue.length,
       inFlight,
@@ -272,8 +386,15 @@ export const engine = {
       lastRankAt,
       ranks: ranks.length,
       adaptive: adaptive.size,
-      coverage: universe ? results.size / universe : 0,
+      coverage: names.length ? results.size / names.length : 0,
       active: document.hidden ? false : running && !paused,
+      batchSize: BATCH_SIZE,
+      batchIndex,
+      timeouts,
+      driftReindex,
+      discovered: extra.size,
+      lastError,
+      ttlHours: TTL_MS / 3_600_000,
     };
   },
 };
