@@ -118,21 +118,35 @@ export function initials(name, symbol) {
   return clean.slice(0, 2).toUpperCase();
 }
 
-/* Safe storage: sandboxed previews can block localStorage. */
+/* Durable store for small preferences. Cookies work on a static host and
+   fall back to memory when the page runs in a sandboxed frame. */
 const memoryStore = new Map();
+const COOKIE_DAYS = 365;
+
+function readCookie(key) {
+  try {
+    const hit = document.cookie.split('; ').find((row) => row.startsWith(`${key}=`));
+    if (!hit) return null;
+    return JSON.parse(decodeURIComponent(hit.slice(key.length + 1)));
+  } catch {
+    return null;
+  }
+}
+
 export const store = {
   get(key, fallback) {
-    try {
-      const raw = localStorage.getItem(key);
-      if (raw === null) return memoryStore.has(key) ? memoryStore.get(key) : fallback;
-      return JSON.parse(raw);
-    } catch {
-      return memoryStore.has(key) ? memoryStore.get(key) : fallback;
-    }
+    const stored = readCookie(key);
+    if (stored !== null) return stored;
+    return memoryStore.has(key) ? memoryStore.get(key) : fallback;
   },
   set(key, value) {
     memoryStore.set(key, value);
-    try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* memory only */ }
+    try {
+      const age = COOKIE_DAYS * 24 * 60 * 60;
+      document.cookie = `${key}=${encodeURIComponent(JSON.stringify(value))}; path=/; max-age=${age}; SameSite=Lax`;
+    } catch {
+      /* memory only */
+    }
   },
 };
 
