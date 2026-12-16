@@ -2,8 +2,9 @@ name: Refresh quotes
 
 on:
   schedule:
-    # Every 30 minutes through the US session (13:30–21:00 UTC).
-    - cron: '*/30 13-21 * * 1-5'
+    # Every 10 minutes through the US session (13:30–21:00 UTC) so on-site
+    # prices move without the page ever having to reload itself.
+    - cron: '*/10 13-21 * * 1-5'
   workflow_dispatch:
 
 permissions:

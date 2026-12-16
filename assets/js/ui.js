@@ -193,21 +193,41 @@ export function countUp(el, target, { duration = 620, format = (v) => v.toFixed(
   requestAnimationFrame(step);
 }
 
+const TOAST_LIMIT = 2;
+
 export function toast(message, tone = 'default') {
   const stack = $('#toast-stack');
   if (!stack) return;
+
+  // Rapid actions used to pile messages up until they covered the screen.
+  // Reuse a visible toast with the same wording and keep the stack short.
+  const existing = [...stack.children].find((node) => node.dataset.msg === message);
+  if (existing) {
+    clearTimeout(Number(existing.dataset.timer));
+    dismiss(existing, 1800);
+    return;
+  }
+
+  while (stack.children.length >= TOAST_LIMIT) stack.firstElementChild.remove();
+
   const el = document.createElement('div');
   el.className = 'toast';
+  el.dataset.msg = message;
   if (tone === 'up') el.style.borderColor = 'rgba(67,211,158,.4)';
   if (tone === 'down') el.style.borderColor = 'rgba(255,107,126,.4)';
   el.textContent = message;
   stack.appendChild(el);
-  setTimeout(() => {
+  dismiss(el, 2200);
+}
+
+function dismiss(el, delay) {
+  const timer = setTimeout(() => {
     el.style.transition = 'opacity 300ms, transform 300ms';
     el.style.opacity = '0';
     el.style.transform = 'translateY(6px)';
     setTimeout(() => el.remove(), 320);
-  }, 2600);
+  }, delay);
+  el.dataset.timer = String(timer);
 }
 
 export function marketSession(now = new Date()) {

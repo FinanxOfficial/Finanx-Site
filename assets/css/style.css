@@ -372,7 +372,7 @@ a, button, input, [role='button'] {
   color: var(--text-muted); font-size: var(--text-sm); margin-top: var(--space-2);
   max-width: 62ch;
 }
-.view-actions { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.view-actions { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; min-width: 0; max-width: 100%; }
 
 .panel {
   background: var(--surface);
@@ -599,6 +599,8 @@ a, button, input, [role='button'] {
   font-size: 0.6875rem; color: var(--text-faint); font-family: var(--font-mono);
 }
 .scan-track { width: 84px; height: 3px; background: var(--surface-offset); border-radius: 2px; overflow: hidden; }
+.scan-status, [data-scan-text] { white-space: nowrap; }
+.panel-head-link { white-space: nowrap; }
 .scan-track i { display: block; height: 100%; width: 0; background: var(--primary); transition: width 300ms var(--ease-out); }
 
 /* ==========================================================================
@@ -616,6 +618,7 @@ a, button, input, [role='button'] {
 .filter-bar .spacer { flex: 1; }
 .input, .select {
   height: 34px; padding: 0 var(--space-3);
+  max-width: 100%; min-width: 0;
   background: var(--surface-2); border: 1px solid var(--divider);
   border-radius: var(--radius-md); color: var(--text);
   font-size: var(--text-xs);
@@ -627,6 +630,7 @@ a, button, input, [role='button'] {
   background-position: calc(100% - 14px) 15px, calc(100% - 9px) 15px;
   background-size: 5px 5px, 5px 5px; background-repeat: no-repeat;
 }
+.view-actions .select { flex: 1 1 150px; }
 .search-input-wrap { position: relative; flex: 1; min-width: 180px; }
 .search-input-wrap svg {
   position: absolute; left: 10px; top: 50%; translate: 0 -50%;
@@ -672,7 +676,7 @@ a, button, input, [role='button'] {
   font-family: var(--font-mono); font-size: 0.5625rem; font-weight: 600; color: var(--text-muted);
 }
 .cell-sym .t { font-family: var(--font-mono); font-size: var(--text-sm); font-weight: 500; color: var(--text); }
-.cell-sym .n { font-family: var(--font-body); font-size: 0.6875rem; color: var(--text-faint); max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
+.cell-sym .n { font-family: var(--font-body); font-size: 0.6875rem; color: var(--text-faint); max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-link { text-decoration: none; color: inherit; display: block; }
 .row-link:hover .t { color: var(--primary); }
 .spark-cell { width: 92px; }
@@ -1007,7 +1011,7 @@ a, button, input, [role='button'] {
 .pick-list { display: flex; flex-direction: column; }
 .pick-row {
   display: grid;
-  grid-template-columns: 58px minmax(0, 1fr) 34px 62px auto;
+  grid-template-columns: 58px minmax(0, 1fr) 34px 62px auto 10px;
   align-items: center; gap: var(--space-2);
   padding: var(--space-3) var(--space-5);
   border-bottom: 1px solid var(--divider);
@@ -1026,7 +1030,7 @@ a, button, input, [role='button'] {
 .pick-row .signal-badge { justify-self: end; }
 
 @media (max-width: 720px) {
-  .pick-row { grid-template-columns: 52px minmax(0, 1fr) 30px 54px auto; padding-inline: var(--space-4); gap: 6px; }
+  .pick-row { grid-template-columns: 52px minmax(0, 1fr) 30px 54px auto 8px; padding-inline: var(--space-4); gap: 6px; }
   .pick-row .signal-badge { font-size: 0.5625rem; padding: 2px 5px; }
 }
 
@@ -1157,7 +1161,8 @@ a, button { -webkit-tap-highlight-color: transparent; }
 .pick-row::after {
   content: '';
   width: 6px; height: 6px; flex: none;
-  margin-left: var(--space-1);
+  justify-self: end;
+  margin-left: 0;
   border-right: 1.5px solid var(--text-faint);
   border-bottom: 1.5px solid var(--text-faint);
   rotate: -45deg; opacity: 0.5;

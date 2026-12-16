@@ -9,7 +9,7 @@ import {
 } from './api.js';
 import { createChart, sparkline, gaugeSvg, refreshPalette } from './charts.js';
 import { patch } from './patch.js';
-import { pruneForecasts } from './cache.js';
+import { pruneForecasts, listForecasts, clearForecasts, TTL_MS } from './cache.js';
 import engine from './engine.js';
 
 const state = {
@@ -23,6 +23,8 @@ const state = {
   lastNav: 'markets',
   screener: { sort: 'score', dir: 'desc', sector: 'all', signal: 'all', q: '', limit: 120 },
   timers: [],
+  settings: { q: '', limit: 40 },
+  cacheRows: null,
   charts: [],
   loadToken: 0,
 };
@@ -186,7 +188,9 @@ function updateScanUI() {
   $$('[data-scan-text]').forEach((el) => {
     el.textContent = warming
       ? `Forecasting ${fmtNumber(status.scanned)}/${fmtNumber(status.universe)}`
-      : `${fmtNumber(status.universe)} tickers forecast`;
+      : status.running
+        ? `Rescanning · pass ${fmtNumber(status.batchIndex)}`
+        : `${fmtNumber(status.universe)} tickers forecast`;
   });
   $$('[data-scan-bar]').forEach((el) => { el.style.width = `${status.running ? pct : 100}%`; });
   const chip = $('#scan-chip');
@@ -225,7 +229,8 @@ function startPolling() {
         state.index = fresh;
         resetCaches();
         engine.invalidate(fresh.generatedAt);
-        render();
+        softRender();
+        updateLiveMeta();
         toast('New market snapshot applied');
       }
     } catch { /* offline is fine */ }
@@ -254,7 +259,7 @@ function parseRoute() {
   const hash = location.hash.replace(/^#/, '') || '/markets';
   const parts = hash.split('/').filter(Boolean);
   if (parts[0] === 'stock' && parts[1]) return { name: 'stock', param: decodeURIComponent(parts[1]).toUpperCase() };
-  if (['markets', 'screener', 'forecast', 'watchlist', 'model'].includes(parts[0])) {
+  if (['markets', 'screener', 'forecast', 'watchlist', 'model', 'settings'].includes(parts[0])) {
     return { name: parts[0], param: null };
   }
   return { name: 'markets', param: null };
@@ -271,19 +276,38 @@ function setActiveNav() {
   });
 }
 
-function render() {
-  destroyCharts();
-  state.route = parseRoute();
-  setActiveNav();
-  const view = {
+function viewFor(name) {
+  return {
     markets: viewMarkets,
     screener: viewScreener,
     forecast: viewForecast,
     watchlist: viewWatchlist,
     stock: viewStock,
     model: viewModel,
-  }[state.route.name] || viewMarkets;
+    settings: viewSettings,
+  }[name] || viewMarkets;
+}
 
+/* A fresh market snapshot should change numbers, not throw the page away.
+   Patching keeps scroll position, focus, chart canvases and every listener. */
+function softRender() {
+  if (!state.index) return;
+  const main = $('#main');
+  if (!main || state.route.name === 'settings') return;
+  patch(main, viewFor(state.route.name)());
+  bindStars();
+  updateScanUI();
+}
+
+function render() {
+  destroyCharts();
+  state.route = parseRoute();
+  if (state.route.name !== 'settings' && state.cacheTimer) {
+    clearInterval(state.cacheTimer);
+    state.cacheTimer = null;
+  }
+  setActiveNav();
+  const view = viewFor(state.route.name);
   const main = $('#main');
   main.innerHTML = view();
   window.scrollTo({ top: 0, behavior: 'instant' in window ? 'instant' : 'auto' });
@@ -1159,6 +1183,198 @@ function refreshWatchlist() {
 /* Views — Method                                                     */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Views — Settings                                                   */
+/* ------------------------------------------------------------------ */
+
+function fmtBytes(n) {
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function fmtSpan(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '—';
+  const mins = Math.max(1, Math.round(ms / 60000));
+  if (mins < 60) return `${mins} min`;
+  const hours = Math.floor(mins / 60);
+  const rest = mins % 60;
+  return rest ? `${hours}h ${rest}m` : `${hours}h`;
+}
+
+function clockOf(ms) {
+  try {
+    return new Date(ms).toLocaleString(undefined, { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return new Date(ms).toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+function viewSettings() {
+  const theme = currentTheme();
+  return `
+  <div class="view">
+    <div class="view-head">
+      <div>
+        <p class="eyebrow">This device</p>
+        <h1>Settings</h1>
+        <p class="view-sub">What Finanx keeps on this device, how much space it takes, and when each forecast was last rebuilt.</p>
+      </div>
+    </div>
+
+    <section class="panel" style="margin-bottom:var(--space-5)">
+      <div class="panel-head"><h2>Appearance</h2><span class="panel-meta">follows your system until you choose</span></div>
+      <div class="panel-body">
+        <div class="segmented" role="group" aria-label="Colour theme">
+          <button type="button" data-theme-set="dark" aria-pressed="${theme === 'dark'}">Dark</button>
+          <button type="button" data-theme-set="light" aria-pressed="${theme === 'light'}">Light</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Forecast cache</h2>
+        <span class="panel-meta" id="cs-stamp">Reading device storage…</span>
+      </div>
+      <div class="panel-body">
+        <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-4)">Each forecast is stored in this browser for twelve hours, or until the live price moves far enough to invalidate it. Sizes are the saved record for that ticker.</p>
+        <div id="cache-summary"></div>
+        <div class="filter-bar" style="margin:var(--space-4) 0 var(--space-3)">
+          <label class="search-input-wrap">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/></svg>
+            <input class="input" id="cs-q" type="search" placeholder="Filter by ticker" value="${esc(state.settings.q)}" aria-label="Filter cached tickers" />
+          </label>
+          <button class="btn btn-sm" id="cs-clear" type="button">Clear cached forecasts</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table" aria-label="Cached forecasts on this device">
+            <thead>
+              <tr>
+                <th scope="col">Ticker</th>
+                <th scope="col">Last forecast</th>
+                <th scope="col">Cache size</th>
+                <th scope="col">Expires</th>
+                <th scope="col">Price at forecast</th>
+              </tr>
+            </thead>
+            <tbody id="cache-body"></tbody>
+          </table>
+        </div>
+        <div id="cs-more-wrap" hidden style="margin-top:var(--space-4)">
+          <button class="btn btn-sm" id="cs-more" type="button">Show all</button>
+        </div>
+        <p class="scan-status" style="margin-top:var(--space-4)">Stored locally in IndexedDB. Clearing it only affects this device; the published market data is untouched.</p>
+      </div>
+    </section>
+  </div>`;
+}
+
+function cachedRows() {
+  const rows = (state.cacheRows || []).map((entry) => {
+    let size = Number.isFinite(entry.bytes) && entry.bytes > 0 ? entry.bytes : null;
+    if (!size) {
+      try { size = JSON.stringify(entry.result).length; } catch { size = null; }
+    }
+    return {
+      symbol: entry.symbol,
+      savedAt: Number.isFinite(entry.savedAt) ? entry.savedAt : 0,
+      size,
+      price: entry.price,
+      expiresIn: (entry.savedAt || 0) + TTL_MS - Date.now(),
+    };
+  });
+  const q = state.settings.q.trim().toLowerCase();
+  const filtered = q ? rows.filter((r) => r.symbol.toLowerCase().includes(q)) : rows;
+  return filtered.sort((a, b) => b.savedAt - a.savedAt);
+}
+
+function renderCacheTable() {
+  const rows = cachedRows();
+  const totalBytes = rows.reduce((sum, r) => sum + (Number.isFinite(r.size) ? r.size : 0), 0);
+  const newest = rows.length ? rows[0].savedAt : null;
+  const oldest = rows.length ? rows[rows.length - 1].savedAt : null;
+
+  const stamp = $('#cs-stamp');
+  if (stamp) stamp.textContent = rows.length ? `${rows.length} tickers · ${fmtBytes(totalBytes)}` : 'Nothing cached yet';
+
+  patch($('#cache-summary'), `<dl class="stat-grid" style="border:1px solid var(--divider);border-radius:var(--radius-md);overflow:hidden">
+    <div class="stat"><dt>Cached forecasts</dt><dd>${fmtNumber(rows.length)}</dd></div>
+    <div class="stat"><dt>Total size</dt><dd>${fmtBytes(totalBytes)}</dd></div>
+    <div class="stat"><dt>Newest forecast</dt><dd>${newest ? esc(timeAgo(new Date(newest).toISOString())) : '—'}</dd></div>
+    <div class="stat"><dt>Oldest forecast</dt><dd>${oldest ? esc(timeAgo(new Date(oldest).toISOString())) : '—'}</dd></div>
+  </dl>`);
+
+  const limit = Number.isFinite(state.settings.limit) ? state.settings.limit : rows.length;
+  const visible = rows.slice(0, limit);
+  patch($('#cache-body'), visible.map((r) => `
+    <tr data-row="${esc(r.symbol)}">
+      <td>
+        <a class="row-link" href="#/stock/${esc(r.symbol)}">
+          <span class="cell-sym">
+            <span class="logo">${esc(initials(stock(r.symbol)?.name, r.symbol))}</span>
+            <span class="t">${esc(r.symbol)}</span>
+          </span>
+        </a>
+      </td>
+      <td><time datetime="${new Date(r.savedAt).toISOString()}" title="${esc(new Date(r.savedAt).toUTCString())}">
+        <span style="display:block">${esc(timeAgo(new Date(r.savedAt).toISOString()))}</span>
+        <span class="flat" style="display:block;font-size:0.6875rem">${esc(clockOf(r.savedAt))}</span>
+      </time></td>
+      <td class="mono">${fmtBytes(r.size)}</td>
+      <td>${r.expiresIn > 0 ? `in ${fmtSpan(r.expiresIn)}` : '<span class="flat">expired</span>'}</td>
+      <td>${Number.isFinite(r.price) ? `$${fmtPrice(r.price)}` : '<span class="flat">—</span>'}</td>
+    </tr>`).join('') || `<tr><td colspan="5"><div class="table-empty">No forecasts cached on this device yet. They appear as the engine works through the universe.</div></td></tr>`);
+
+  const moreWrap = $('#cs-more-wrap');
+  const moreBtn = $('#cs-more');
+  if (moreWrap && moreBtn) {
+    moreWrap.hidden = rows.length <= limit;
+    moreBtn.textContent = `Show all ${fmtNumber(rows.length)} tickers`;
+  }
+}
+
+async function loadCacheRows() {
+  try {
+    state.cacheRows = await listForecasts();
+  } catch {
+    state.cacheRows = [];
+  }
+  if (state.route.name === 'settings') renderCacheTable();
+}
+
+function mountSettings() {
+  $$('[data-theme-set]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.themeSet;
+      if (next === currentTheme()) return;
+      applyTheme(next);
+    });
+  });
+
+  $('#cs-q')?.addEventListener('input', debounce((e) => {
+    state.settings.q = e.target.value;
+    renderCacheTable();
+  }, 140));
+
+  $('#cs-more')?.addEventListener('click', () => {
+    state.settings.limit = Infinity;
+    renderCacheTable();
+  });
+
+  $('#cs-clear')?.addEventListener('click', async () => {
+    await clearForecasts();
+    state.cacheRows = [];
+    renderCacheTable();
+    toast('Cached forecasts cleared from this device');
+  });
+
+  loadCacheRows();
+  clearInterval(state.cacheTimer);
+  state.cacheTimer = setInterval(loadCacheRows, 20000);
+}
+
 function viewModel() {
   const updated = state.index ? new Date(state.index.generatedAt).toUTCString() : '—';
   return `
@@ -1168,6 +1384,9 @@ function viewModel() {
         <p class="eyebrow">Architecture</p>
         <h1>How Finanx works</h1>
         <p class="view-sub">A static-first PWA: yfinance snapshots on a schedule, machine learning in a Web Worker, zero server in the loop.</p>
+      </div>
+      <div class="view-actions">
+        <a class="btn btn-sm" href="#/settings">Settings</a>
       </div>
     </div>
 
@@ -1461,6 +1680,10 @@ function mountView() {
   if (route.name === 'watchlist') {
     bindStars();
   }
+
+  if (route.name === 'settings') {
+    mountSettings();
+  }
 }
 
 function mountForecastView() {
@@ -1703,7 +1926,7 @@ function bindChrome() {
       if (fresh.generatedAt !== state.index.generatedAt) {
         state.index = fresh;
         resetCaches();
-        render();
+        softRender();
         startScanReset();
         toast('Market data refreshed');
       } else {

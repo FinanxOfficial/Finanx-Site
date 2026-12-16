@@ -74,9 +74,12 @@ async function withStore(mode, run) {
 }
 
 function record(symbol, result, price) {
+  let bytes = 0;
+  try { bytes = JSON.stringify(result).length; } catch { bytes = 0; }
   return {
     symbol,
     result,
+    bytes,
     price: Number.isFinite(price) ? price : (Number.isFinite(result?.lastPrice) ? result.lastPrice : null),
     savedAt: Date.now(),
     forDate: new Date().toISOString().slice(0, 10),

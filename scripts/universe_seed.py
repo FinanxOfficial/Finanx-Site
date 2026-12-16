@@ -242,10 +242,24 @@ def save_registry(universe):
     REGISTRY.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
 
 
-def discover_from_screeners(limit_per_query=40):
-    """New names surfaced by Yahoo's own screens — genuine universe discovery."""
+def discover_from_screeners(limit_per_query=50):
+    """New names surfaced by Yahoo's own screens — genuine universe discovery.
+
+    Several screens are combined so the universe keeps widening beyond the
+    large-cap indices: momentum names, small caps, growth and short squeezes.
+    Each query fails independently, so a blocked screen never stops the run.
+    """
     found = {}
-    queries = ("most_actives", "day_gainers", "day_losers")
+    queries = (
+        "most_actives",
+        "day_gainers",
+        "day_losers",
+        "small_cap_gainers",
+        "aggressive_small_caps",
+        "growth_technology_stocks",
+        "undervalued_growth_stocks",
+        "most_shorted_stocks",
+    )
     try:
         from yfinance import screen as yf_screen
     except Exception:
