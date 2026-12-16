@@ -5,6 +5,10 @@ Finanx data pipeline.
 Pulls daily OHLCV and company fundamentals from yfinance and writes compact
 JSON snapshots consumed by the static PWA. Runs on a schedule through GitHub
 Actions; can also be run locally:  python scripts/fetch_data.py
+
+The scanned universe is resolved fresh each run from live index membership,
+the persisted discovery registry and Yahoo's own screeners, so the product
+keeps widening its coverage instead of scanning a fixed list.
 """
 
 from __future__ import annotations
@@ -20,24 +24,13 @@ from pathlib import Path
 import pandas as pd
 import yfinance as yf
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from universe_seed import normalise_sector, resolve_universe, save_registry  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 HIST = DATA / "history"
-
-# Scored equities, grouped by sector for the screener.
-STOCKS = {
-    "Technology": ["AAPL", "MSFT", "NVDA", "GOOGL", "META", "AVGO", "AMD", "CRM", "ORCL", "ADBE", "NFLX", "CSCO"],
-    "Consumer": ["AMZN", "TSLA", "WMT", "COST", "HD", "MCD", "NKE", "PG", "KO", "PEP"],
-    "Financials": ["JPM", "BAC", "GS", "V", "MA", "AXP", "BLK"],
-    "Healthcare": ["UNH", "JNJ", "LLY", "PFE", "ABBV", "MRK", "TMO"],
-    "Energy": ["XOM", "CVX", "COP", "SLB"],
-    "Industrials": ["CAT", "BA", "HON", "GE", "UPS", "LMT"],
-    "Communication": ["DIS", "VZ", "T", "TMUS"],
-    "Utilities": ["NEE", "DUK", "SO"],
-    "Materials": ["LIN", "FCX", "SHW"],
-    "Real Estate": ["AMT", "PLD", "SPG"],
-    "Semiconductors": ["INTC", "MU", "QCOM", "TXN", "LRCX"],
-}
 
 INDICES = {
     "^GSPC": "S&P 500",
@@ -67,6 +60,8 @@ MARKET_ETFS = {
 }
 
 PERIOD = "2y"
+BATCH_SIZE = 60
+PROFILE_BUDGET = int(os.environ.get("FINANX_PROFILE_BUDGET", "1200"))
 
 
 def clean(value, digits=4):
@@ -140,13 +135,19 @@ def download_batch(symbols):
 
 
 def build_frames(symbols):
-    # Yahoo occasionally drops a ticker from a large batch, so retry the gaps.
-    frames = download_batch(symbols)
+    """Chunked, with retries for anything Yahoo drops from a batch."""
+    frames = {}
+    chunks = [symbols[i:i + BATCH_SIZE] for i in range(0, len(symbols), BATCH_SIZE)]
+    for index, chunk in enumerate(chunks, 1):
+        got = download_batch(chunk)
+        frames.update(got)
+        print(f"  batch {index}/{len(chunks)}: {len(got)}/{len(chunk)} series")
+
     for attempt in range(2):
         missing = [sym for sym in symbols if sym not in frames]
         if not missing:
             break
-        print(f"retrying {len(missing)} missing series: {' '.join(missing)}", file=sys.stderr)
+        print(f"retrying {len(missing)} missing series", file=sys.stderr)
         time.sleep(2 + attempt * 2)
         frames.update(download_batch(missing))
     return frames
@@ -188,10 +189,12 @@ def summarize(df: pd.DataFrame, meta: dict):
         out["kind"] = meta["kind"]
     if meta.get("sector"):
         out["sector"] = meta["sector"]
+    if meta.get("discoveredAt"):
+        out["discoveredAt"] = meta["discoveredAt"]
     return out
 
 
-def fetch_info(symbol, retries=2):
+def fetch_info(symbol, retries=1):
     for attempt in range(retries + 1):
         try:
             info = yf.Ticker(symbol).get_info() or {}
@@ -267,15 +270,126 @@ def profile_payload(symbol, info, fallback_name):
     return out
 
 
+def previous_sectors():
+    """Sector hints from the last published snapshot, for names not yet profiled."""
+    path = DATA / "index.json"
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return {row["symbol"]: row.get("sector") for row in raw.get("stocks", []) if row.get("sector")}
+    except Exception:
+        return {}
+
+
+def previous_quotes():
+    path = DATA / "index.json"
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return {row["symbol"]: row for row in raw.get("stocks", [])}
+    except Exception:
+        return {}
+
+
+def run_profile_backfill():
+    """--profiles: enrich company profiles only, patching the published snapshot.
+
+    Fundamentals are the slow, rate-limited part of a full run. This mode lets
+    the schedule chip away at them without re-downloading price history, and it
+    patches names, sectors and valuation fields into index.json so the site
+    reflects each newly profiled company immediately.
+    """
+    index_path = DATA / "index.json"
+    fundamentals_path = DATA / "fundamentals.json"
+    if not index_path.exists():
+        print("no index.json to enrich", file=sys.stderr)
+        return
+
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    stocks = index.get("stocks", [])
+    profiles = {}
+    if fundamentals_path.exists():
+        profiles = json.loads(fundamentals_path.read_text(encoding="utf-8")).get("profiles", {})
+
+    pending = [row for row in stocks if row.get("symbol") and row["symbol"] not in profiles]
+    print(f"profiles: {len(profiles)} cached, {len(pending)} pending")
+    budget_end = time.time() + PROFILE_BUDGET
+    added = 0
+
+    for row in pending:
+        if time.time() > budget_end:
+            print("  profile budget reached", file=sys.stderr)
+            break
+        sym = row["symbol"]
+        info = fetch_info(sym)
+        if not info:
+            time.sleep(1.2)
+            continue
+        prof = profile_payload(sym, info, row.get("name") or sym)
+        prof["symbol"] = sym
+        if prof.get("sector"):
+            prof["sector"] = normalise_sector(prof["sector"])
+        prof.setdefault("sector", row.get("sector"))
+        profiles[sym] = prof
+        added += 1
+        # Patch the published row in place.
+        if prof.get("sector"):
+            row["sector"] = prof["sector"]
+        row["name"] = prof.get("name") or row.get("name")
+        row["pe"] = prof.get("trailingPE")
+        row["fwdPe"] = prof.get("forwardPE")
+        row["marketCap"] = prof.get("marketCap")
+        row["divYield"] = prof.get("dividendYield")
+        row["beta"] = prof.get("beta")
+        row["targetMean"] = prof.get("targetMeanPrice")
+        row["recKey"] = prof.get("recommendationKey")
+        row["eps"] = prof.get("trailingEps")
+        row["profitMargin"] = prof.get("profitMargins")
+        row["revenueGrowth"] = prof.get("revenueGrowth")
+        if added % 10 == 0:
+            print(f"  profiled {added}…")
+        time.sleep(0.4)
+
+    generated = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    write_json(index_path, index)
+    write_json(fundamentals_path, {"generatedAt": generated, "profiles": profiles})
+    print(f"profiles: added {added}, total {len(profiles)}")
+
+
 def main():
     # --lite refreshes quotes, scores and breadth only: small, fast commits for
     # the intraday schedule. Full runs rewrite price history and profiles.
+    if "--profiles" in sys.argv:
+        run_profile_backfill()
+        return
     lite = "--lite" in sys.argv
     DATA.mkdir(parents=True, exist_ok=True)
     HIST.mkdir(parents=True, exist_ok=True)
 
-    all_stocks = [(sym, sector) for sector, syms in STOCKS.items() for sym in syms]
-    stock_meta = {sym: {"symbol": sym, "sector": sector, "kind": "stock"} for sym, sector in all_stocks}
+    print("resolving universe…")
+    universe = resolve_universe(discover=not lite)
+    print(f"universe: {len(universe)} symbols")
+
+    sectors_cache = previous_sectors()
+    for sym, meta in universe.items():
+        if not meta.get("sector"):
+            meta["sector"] = sectors_cache.get(sym)
+
+    stock_meta = {
+        sym: {
+            "symbol": sym,
+            "name": meta.get("name"),
+            "sector": meta.get("sector"),
+            "kind": "stock",
+            "discoveredAt": meta.get("discoveredAt"),
+        }
+        for sym, meta in universe.items()
+    }
+    smoke_limit = int(os.environ.get("FINANX_UNIVERSE_LIMIT", "0"))
+    if smoke_limit:
+        stock_meta = dict(list(stock_meta.items())[:smoke_limit])
     index_meta = {sym: {"symbol": sym, "name": name, "kind": "index"} for sym, name in INDICES.items()}
     sector_meta = {sym: {"symbol": sym, "name": name, "kind": "sector"} for sym, name in SECTORS.items()}
     etf_meta = {sym: {"symbol": sym, "name": name, "kind": "etf"} for sym, name in MARKET_ETFS.items()}
@@ -289,9 +403,10 @@ def main():
     for sym, meta in {**stock_meta, **index_meta, **sector_meta, **etf_meta}.items():
         df = frames.get(sym)
         if df is None:
-            print(f"  missing history: {sym}", file=sys.stderr)
             continue
         quotes[sym] = summarize(df, meta)
+        if lite:
+            continue
         hist = {
             "symbol": sym,
             "dates": [d.strftime("%Y-%m-%d") for d in df.index],
@@ -301,24 +416,45 @@ def main():
             "close": [clean(v, 2) for v in df["Close"].tolist()],
             "volume": [int(v) if math.isfinite(float(v)) else 0 for v in df["Volume"].fillna(0).tolist()],
         }
-        if not lite:
-            write_json(HIST / f"{sym.replace('^', '_')}.json", hist)
+        write_json(HIST / f"{sym.replace('^', '_')}.json", hist)
 
-    # Fundamentals for scored equities
+    # Fundamentals: incremental, so a wider universe fills in over a few runs
+    # instead of one enormous burst of requests.
     profiles = {}
-    for sym, sector in ([] if lite else all_stocks):
-        if sym not in quotes:
-            continue
-        info = fetch_info(sym)
-        prof = profile_payload(sym, info, quotes[sym]["name"])
-        prof.setdefault("sector", sector)
-        prof["symbol"] = sym
-        profiles[sym] = prof
-        print(f"  profile {sym}: {len(prof.get('longBusinessSummary') or '')} chars")
+    fundamentals_path = DATA / "fundamentals.json"
+    if fundamentals_path.exists():
+        # Cached profiles are reused on light runs too, so a quote refresh never
+        # wipes valuation fields or company names from the published snapshot.
+        try:
+            profiles = json.loads(fundamentals_path.read_text(encoding="utf-8")).get("profiles", {})
+        except Exception:
+            profiles = {}
 
-    stocks = [quotes[s] for s, _ in all_stocks if s in quotes]
-    for q in stocks:
-        p = profiles.get(q["symbol"], {})
+    if not lite:
+        budget_end = time.time() + PROFILE_BUDGET
+        pending = [sym for sym in stock_meta if sym in quotes and sym not in profiles]
+        print(f"profiles: {len(profiles)} cached, {len(pending)} pending")
+        for sym in pending:
+            if time.time() > budget_end:
+                print(f"  profile budget reached, {len(pending) - len(profiles)} deferred", file=sys.stderr)
+                break
+            info = fetch_info(sym)
+            prof = profile_payload(sym, info, quotes[sym]["name"])
+            prof["symbol"] = sym
+            if prof.get("sector"):
+                prof["sector"] = normalise_sector(prof["sector"])
+            prof.setdefault("sector", stock_meta[sym].get("sector"))
+            profiles[sym] = prof
+        print(f"profiles: {len(profiles)} total")
+
+    stocks = []
+    for sym, meta in stock_meta.items():
+        q = quotes.get(sym)
+        if not q:
+            continue
+        p = profiles.get(sym, {})
+        if p.get("sector"):
+            q["sector"] = p["sector"]
         q.update(
             {
                 "pe": p.get("trailingPE"),
@@ -334,8 +470,17 @@ def main():
             }
         )
         q["name"] = p.get("name") or q["name"]
+        stocks.append(q)
 
-    # Breadth from the scored universe only
+    # Lite runs must not lose companies that simply had no fresh quote today.
+    if lite:
+        published = previous_quotes()
+        seen = {q["symbol"] for q in stocks}
+        for sym, row in published.items():
+            if sym not in seen:
+                stocks.append(row)
+
+    # Breadth from the scanned universe
     advancers = sum(1 for q in stocks if (q.get("changePct") or 0) > 0)
     decliners = sum(1 for q in stocks if (q.get("changePct") or 0) < 0)
     above50 = 0
@@ -357,6 +502,7 @@ def main():
             continue
         sectors.append({**q, "name": name})
 
+    discovered = [row for row in stocks if row.get("discoveredAt")]
     now = datetime.now(timezone.utc)
     generated = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -372,6 +518,8 @@ def main():
             "unchanged": max(0, len(stocks) - advancers - decliners),
             "above50dma": round(above50 / counted * 100, 1) if counted else None,
             "universe": len(stocks),
+            "discovered": len(discovered),
+            "thisRun": len(universe),
         },
     }
 
@@ -381,12 +529,16 @@ def main():
         "stocks": len(stocks),
         "indices": len(indices),
         "historyDays": quotes.get("SPY", {}).get("bars"),
-        "universe": len(stocks),
+        "universe": len(universe),
+        "discovered": len(discovered),
+        "profiled": len(profiles),
+        "lastDiscovery": max((row["discoveredAt"] for row in discovered), default=None),
     }
 
     size_index = write_json(DATA / "index.json", index_payload)
     if not lite:
         write_json(DATA / "fundamentals.json", {"generatedAt": generated, "profiles": profiles})
+        save_registry(universe)
     write_json(DATA / "status.json", status_payload)
 
     print(f"wrote {len(stocks)} stocks, {len(indices)} indices, {len(profiles)} profiles")

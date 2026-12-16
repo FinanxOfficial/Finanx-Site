@@ -78,12 +78,12 @@ function getWorker() {
   return worker;
 }
 
-async function analyzeOnMainThread(bars, fundamentals) {
+async function analyzeOnMainThread(bars, fundamentals, prior) {
   const { analyze } = await import('./ml.js');
-  return analyze(bars, fundamentals);
+  return analyze(bars, fundamentals, prior);
 }
 
-export async function analyzeSymbol(symbol, fundamentals) {
+export async function analyzeSymbol(symbol, fundamentals, prior = null) {
   if (analysisCache.has(symbol)) return analysisCache.get(symbol);
   const bars = await loadHistory(symbol);
   let result;
@@ -93,7 +93,7 @@ export async function analyzeSymbol(symbol, fundamentals) {
       result = await new Promise((resolve, reject) => {
         const id = ++seq;
         pending.set(id, { resolve, reject });
-        w.postMessage({ id, symbol, bars, fundamentals: fundamentals || null });
+        w.postMessage({ id, symbol, bars, fundamentals: fundamentals || null, prior: prior || null });
         setTimeout(() => {
           if (pending.has(id)) {
             pending.delete(id);
@@ -102,10 +102,10 @@ export async function analyzeSymbol(symbol, fundamentals) {
         }, 15000);
       });
     } catch {
-      result = await analyzeOnMainThread(bars, fundamentals);
+      result = await analyzeOnMainThread(bars, fundamentals, prior);
     }
   } else {
-    result = await analyzeOnMainThread(bars, fundamentals);
+    result = await analyzeOnMainThread(bars, fundamentals, prior);
   }
   if (result) analysisCache.set(symbol, result);
   return result;

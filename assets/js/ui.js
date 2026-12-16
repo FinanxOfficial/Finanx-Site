@@ -148,7 +148,32 @@ export const store = {
       /* memory only */
     }
   },
+
+  /* Larger blobs — model state, cached forecasts — go to local storage when
+     the browser allows it, and silently fall back to memory otherwise. */
+  bigGet(key) {
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (raw) return JSON.parse(raw);
+    } catch { /* blocked or quota */ }
+    return bigStore.has(key) ? bigStore.get(key) : null;
+  },
+  bigSet(key, value) {
+    bigStore.set(key, value);
+    try {
+      window.localStorage.setItem(key, JSON.stringify(value));
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  bigRemove(key) {
+    bigStore.delete(key);
+    try { window.localStorage.removeItem(key); } catch { /* noop */ }
+  },
 };
+
+const bigStore = new Map();
 
 export function countUp(el, target, { duration = 620, format = (v) => v.toFixed(2), decimals = 2 } = {}) {
   if (!el) return;

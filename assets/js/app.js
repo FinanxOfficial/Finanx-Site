@@ -8,6 +8,7 @@ import {
   getHistory, scanUniverse, resetCaches,
 } from './api.js';
 import { createChart, sparkline, gaugeSvg } from './charts.js';
+import engine from './engine.js';
 
 const state = {
   index: null,
@@ -18,7 +19,7 @@ const state = {
   range: '6M',
   fcSymbol: null,
   lastNav: 'markets',
-  screener: { sort: 'score', dir: 'desc', sector: 'all', signal: 'all', q: '' },
+  screener: { sort: 'score', dir: 'desc', sector: 'all', signal: 'all', q: '', limit: 120 },
   timers: [],
   charts: [],
   loadToken: 0,
@@ -35,10 +36,10 @@ async function boot() {
     state.fundamentals = fundamentals;
     state.scan.total = index.stocks.length;
     state.fcSymbol = index.stocks[0]?.symbol || 'AAPL';
+    startEngine();
     render();
     updateLiveMeta();
     startPolling();
-    scheduleScan();
     registerServiceWorker();
   } catch (error) {
     $('#main').innerHTML = `
@@ -53,55 +54,89 @@ async function boot() {
   }
 }
 
-function scheduleScan() {
-  if (state.scan.running || !state.index) return;
-  state.scan.running = true;
-  const symbols = state.index.stocks.map((s) => s.symbol);
-  scanUniverse(symbols, state.fundamentals, {
-    onResult: (symbol, result) => {
+function startEngine() {
+  engine.configure({
+    symbols: () => (state.index ? state.index.stocks.map((s) => s.symbol) : []),
+    fundamentals: () => state.fundamentals,
+  });
+  engine.subscribe((type, payload) => {
+    if (type === 'status') { updateScanUI(); return; }
+    if (type === 'rank') {
+      if (state.route.name === 'markets') refreshMarketLists();
+      if (state.route.name === 'screener') debouncedStreamRefresh();
+      return;
+    }
+    if (type === 'result') {
+      const { symbol } = payload;
       updateScanUI();
       if (['markets', 'screener', 'watchlist', 'forecast'].includes(state.route.name)) {
         debouncedStreamRefresh();
       }
       if (state.route.name === 'stock' && state.route.param === symbol) {
-        mountCharts();
+        const panel = $('#stock-horizons');
+        const a = analysis(symbol);
+        if (panel && a && panel.dataset.pending === '1') {
+          render();
+        }
       }
-    },
-    onProgress: (done, total) => {
-      state.scan.done = done;
-      state.scan.total = total;
-      updateScanUI();
-    },
-  }).then(() => {
-    state.scan.running = false;
-    updateScanUI();
-    debouncedStreamRefresh();
+    }
   });
+  engine.start();
+  // A user's own names should never wait behind an alphabet of 600 others.
+  [...state.watch].reverse().forEach((symbol) => engine.boost(symbol));
+  updateScanUI();
 }
 
-const debouncedStreamRefresh = debounce(() => {
+/* The engine streams a result every few milliseconds, so a plain debounce
+   would starve forever. This runs at most once per window and always trailing. */
+function streamScheduler(fn, ms = 300) {
+  let timer = null;
+  let last = 0;
+  return () => {
+    const now = Date.now();
+    if (now - last >= ms) {
+      last = now;
+      fn();
+      return;
+    }
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = null;
+      last = Date.now();
+      fn();
+    }, ms - (now - last));
+  };
+}
+
+const debouncedStreamRefresh = streamScheduler(() => {
   if (state.route.name === 'screener') refreshScreenerRows();
   if (state.route.name === 'markets') refreshMarketLists();
   if (state.route.name === 'watchlist') refreshWatchlist();
   if (state.route.name === 'forecast') refreshForecastPanels();
-}, 260);
+}, 300);
 
 /* ------------------------------------------------------------------ */
 /* Live status                                                        */
 /* ------------------------------------------------------------------ */
 
 function updateScanUI() {
-  const pct = state.scan.total ? Math.round((state.scan.done / state.scan.total) * 100) : 0;
+  const status = engine.status();
+  const pct = status.universe ? Math.round((status.scanned / status.universe) * 100) : 0;
+  const warming = status.running && status.scanned < status.universe;
   $$('[data-scan-text]').forEach((el) => {
-    el.textContent = state.scan.running
-      ? `Scoring ${state.scan.done}/${state.scan.total}`
-      : `${state.scan.total} tickers scored`;
+    el.textContent = warming
+      ? `Forecasting ${fmtNumber(status.scanned)}/${fmtNumber(status.universe)}`
+      : `${fmtNumber(status.universe)} tickers forecast`;
   });
-  $$('[data-scan-bar]').forEach((el) => { el.style.width = `${state.scan.running ? pct : 100}%`; });
+  $$('[data-scan-bar]').forEach((el) => { el.style.width = `${status.running ? pct : 100}%`; });
   const chip = $('#scan-chip');
-  if (chip) chip.textContent = state.scan.running ? `Scanning ${pct}%` : 'Models ready';
+  if (chip) chip.textContent = status.running ? `Engine ${pct}%` : 'Models ready';
+  $$('[data-engine-ranked]').forEach((el) => { el.textContent = fmtNumber(status.ranks); });
+  $$('[data-engine-coverage]').forEach((el) => { el.textContent = `${pct}%`; });
+  $$('[data-engine-rate]').forEach((el) => { el.textContent = `${status.perMinute.toFixed(0)}/min`; });
+  $$('[data-engine-adaptive]').forEach((el) => { el.textContent = fmtNumber(status.adaptive); });
+  $$('[data-engine-queue]').forEach((el) => { el.textContent = fmtNumber(status.queued); });
 }
-
 function updateLiveMeta() {
   if (!state.index) return;
   const session = marketSession();
@@ -129,8 +164,8 @@ function startPolling() {
         const fresh = await loadIndex({ bust: true });
         state.index = fresh;
         resetCaches();
+        engine.invalidate(fresh.generatedAt);
         render();
-        startScanReset();
         toast('New market snapshot applied');
       }
     } catch { /* offline is fine */ }
@@ -147,10 +182,8 @@ function startPolling() {
 }
 
 function startScanReset() {
-  state.scan.done = 0;
-  state.scan.running = false;
+  engine.invalidate(String(Date.now()));
   updateScanUI();
-  scheduleScan();
 }
 
 /* ------------------------------------------------------------------ */
@@ -299,10 +332,10 @@ function viewMarkets() {
       <div>
         <p class="eyebrow">US equities · ${esc(session.label)}</p>
         <h1>Market overview</h1>
-        <p class="view-sub">Hybrid ML scores on ${d.stocks.length} large caps, refreshed from yfinance. Every forecast is computed on your device.</p>
+        <p class="view-sub">Hybrid ML scores on ${d.stocks.length} US equities, with the universe widening on every data refresh. Models run on your device and keep forecasting in the background.</p>
       </div>
       <div class="view-actions">
-        <span class="chip" id="scan-chip" data-tone="amber">${state.scan.running ? 'Scanning' : 'Models ready'}</span>
+        <span class="chip" id="scan-chip" data-tone="amber">${engine.status().running ? 'Engine live' : 'Models ready'}</span>
         <span class="chip">${scanBadge()}</span>
       </div>
     </div>
@@ -327,7 +360,7 @@ function viewMarkets() {
             ${['1M', '3M', '6M', '1Y'].map((r) => `<button data-market-range="${r}" aria-pressed="${state.range === r}">${r}</button>`).join('')}
           </div>
         </div>
-        <div class="chart-wrap" id="market-chart" style="min-height:280px"></div>
+        <div class="chart-wrap" id="market-chart"></div>
         <div class="chart-legend">
           <span style="color:var(--text-muted)"><i class="legend-dash" style="background:#e9ebee"></i> S&amp;P 500 ETF</span>
           <span style="color:var(--blue)"><i class="legend-dash" style="background:currentColor"></i> SMA 50</span>
@@ -380,10 +413,16 @@ function viewMarkets() {
     <div class="layout-split-even" style="margin-bottom:var(--space-5)">
       <section class="panel" aria-labelledby="picks-title">
         <div class="panel-head">
-          <h2 id="picks-title">Model top picks</h2>
-          <span class="panel-meta">30-day expected</span>
+          <h2 id="picks-title">Live recommendations</h2>
+          <span class="panel-meta" data-rank-meta>ranked on predicted return</span>
         </div>
         <div id="ml-picks">${topPicksHtml()}</div>
+        <div class="engine-foot">
+          <span><b data-engine-ranked>0</b> ranked</span>
+          <span><b data-engine-coverage>0%</b> scanned</span>
+          <span><b data-engine-rate>0/min</b> forecasts</span>
+          <span><b data-engine-queue>0</b> queued</span>
+        </div>
       </section>
 
       <div class="stack">
@@ -422,6 +461,21 @@ function moverRow(s) {
 
 function topPicksHtml() {
   if (!state.index) return '';
+  const ranked = engine.top(6);
+  if (ranked.length) {
+    return `<div class="pick-list">${ranked.map((r) => {
+      const s = stock(r.symbol) || { name: r.symbol, symbol: r.symbol };
+      return `<a class="pick-row" href="#/stock/${esc(r.symbol)}">
+        <span class="psym">${esc(r.symbol)}</span>
+        <span class="pname">${esc(s.name)}</span>
+        <span class="pscore">${Math.round(r.score)}</span>
+        <span class="pfc ${pctClass(r.exp21)}">${fmtPct(r.exp21 * 100, 1)}</span>
+        ${signalBadge(r.signal)}
+      </a>`;
+    }).join('')}</div>
+    <p class="pick-note">Ranked by expected 21-day return, weighted by model confidence. Re-ranks as the background engine finishes forecasts.</p>`;
+  }
+
   const scored = state.index.stocks
     .map((s) => ({ stock: s, a: analysis(s.symbol) }))
     .filter((x) => x.a)
@@ -468,7 +522,7 @@ function viewScreener() {
         <p class="view-sub">Every ticker is scored by the hybrid ensemble. Sort by conviction, expected return or risk-adjusted signal strength.</p>
       </div>
       <div class="view-actions">
-        <span class="chip" data-tone="amber" id="scan-chip">${state.scan.running ? 'Scanning' : 'Models ready'}</span>
+        <span class="chip" data-tone="amber" id="scan-chip">${engine.status().running ? 'Engine live' : 'Models ready'}</span>
       </div>
     </div>
 
@@ -509,6 +563,10 @@ function viewScreener() {
         </table>
       </div>
     </section>
+
+    <div class="screen-more" id="screen-more-wrap" hidden>
+      <button class="btn btn-sm" id="screen-more">Show every result</button>
+    </div>
 
     <div class="disclaimer">Signals combine price-derived features with valuation and quality inputs. Confidence reflects out-of-sample consistency of the ensemble, not a guarantee. Do your own research.</div>
   </div>`;
@@ -559,7 +617,15 @@ function refreshScreenerRows() {
   const { rows } = screenerRows();
   const count = $('#screen-count');
   if (count) count.textContent = `${rows.length} of ${state.index.stocks.length}`;
-  body.innerHTML = rows.map(({ s, a }) => `
+  const limit = Number.isFinite(state.screener.limit) ? state.screener.limit : rows.length;
+  const visible = rows.slice(0, limit);
+  const moreWrap = $('#screen-more-wrap');
+  const moreBtn = $('#screen-more');
+  if (moreWrap && moreBtn) {
+    moreWrap.hidden = rows.length <= limit;
+    moreBtn.textContent = `Show all ${fmtNumber(rows.length)} results`;
+  }
+  body.innerHTML = visible.map(({ s, a }) => `
     <tr data-row="${esc(s.symbol)}">
       <td>
         <a class="row-link" href="#/stock/${esc(s.symbol)}">
@@ -743,7 +809,7 @@ function viewStock() {
     return `<div class="empty">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/></svg>
       <h3>${esc(symbol)} is not in the scored universe</h3>
-      <p>Finanx covers ${state.index?.stocks.length || 0} large-cap US equities. Try the screener to browse the full list.</p>
+      <p>Finanx covers ${state.index?.stocks.length || 0} US equities and keeps widening coverage. Try the screener to browse the full list.</p>
       <a class="btn btn-primary" href="#/screener">Open screener</a>
     </div>`;
   }
@@ -1049,8 +1115,9 @@ function viewModel() {
       <div class="panel-body">
         <div class="flow">
           ${[
-            ['yfinance', 'Two years of adjusted OHLCV plus company fundamentals for 64 US large caps and the major indices.'],
-            ['Scheduled snapshot', 'A GitHub Actions job refreshes the JSON dataset on a 30-minute cadence during US market hours.'],
+            ['yfinance', 'Two years of adjusted OHLCV plus company fundamentals for US equities, the major indices and sector ETFs.'],
+            ['Universe discovery', 'Every run re-reads live S&P 500 and Nasdaq-100 membership and the Yahoo screeners, so new listings join the scan and the registry only grows.'],
+            ['Scheduled snapshot', 'A GitHub Actions job refreshes the JSON dataset on a 30-minute cadence during US market hours, with a full history rebuild each evening.'],
             ['Edge delivery', 'GitHub Pages serves the static bundle. A service worker caches the shell so the app opens instantly and offline.'],
             ['On-device models', 'A Web Worker fits the ensemble per ticker. No price data leaves the browser and no inference cost is paid.'],
             ['Interface', 'Canvas charts, streaming scores and a responsive shell: rail on desktop, bottom tabs on mobile.'],
@@ -1067,43 +1134,63 @@ function viewModel() {
       <article class="method-card">
         <p class="step-no">MODEL 01</p>
         <h3>Ridge regression</h3>
-        <p>L2-regularised linear model over 17 standardised technical features. Fast, stable and interpretable — it carries the bulk of the linear signal.</p>
+        <p>L2-regularised linear model over 26 standardised technical features. Fast, stable and interpretable — it carries the bulk of the linear signal.</p>
       </article>
       <article class="method-card">
         <p class="step-no">MODEL 02</p>
         <h3>Gradient-boosted stumps</h3>
-        <p>55 shallow trees fitted to ridge residuals. Captures non-linear interactions such as volatility regimes and volume surges without a heavy runtime.</p>
+        <p>45 shallow trees fitted to the forward return. Captures non-linear interactions such as volatility regimes and volume surges without a heavy runtime.</p>
       </article>
       <article class="method-card">
         <p class="step-no">MODEL 03</p>
         <h3>Momentum anchor</h3>
-        <p>A no-fit baseline blending 5-day and 21-day momentum. It stabilises the ensemble when the learned models disagree in choppy markets.</p>
+        <p>A no-fit baseline blending 5-day, 21-day and acceleration momentum. It stabilises the ensemble when the learned models disagree in choppy markets.</p>
+      </article>
+      <article class="method-card">
+        <p class="step-no">MODEL 04</p>
+        <h3>Stacked weighting</h3>
+        <p>Information-coefficient weights are blended with the simplex weights that minimise out-of-sample squared error, so the combination is estimated rather than assumed.</p>
       </article>
     </div>
 
     <div class="layout-split">
       <section class="panel">
-        <div class="panel-head"><h2>Feature set</h2><span class="panel-meta">17 inputs</span></div>
+        <div class="panel-head"><h2>Feature set</h2><span class="panel-meta">26 inputs</span></div>
         <div class="panel-body">
-          <p class="prose" style="font-size:var(--text-sm)">Returns across five horizons, price relative to the 20/50/200-day averages, MACD histogram, RSI, Bollinger %B, realised volatility, volume surge, ATR, distance from the 52-week extremes, overnight gap and intraday range. Everything is computed from the same adjusted close series, so there is no look-ahead leakage.</p>
+          <p class="prose" style="font-size:var(--text-sm)">Returns across six horizons, price relative to the 20/50/200-day averages, MACD histogram, RSI and its slope, Bollinger %B, realised volatility and its term structure, volume surge and volume z-score, ATR, distance from the 52-week extremes, overnight gap, intraday range, 20-day skew, return autocorrelation, momentum acceleration and position in the 20-day range. Everything is computed from the same adjusted series, so there is no look-ahead leakage.</p>
           <div style="display:flex;flex-wrap:wrap;gap:var(--space-2);margin-top:var(--space-4)">
-            ${['1D return', '5D return', '21D return', '63D return', 'SMA 20', 'SMA 50', 'SMA 200', 'MACD', 'RSI 14', 'Bollinger %B', 'Realised vol', 'Volume surge', 'ATR %', '52w high', '52w low', 'Gap', 'Intraday range'].map((f) => `<span class="chip">${f}</span>`).join('')}
+            ${['1D', '5D', '10D', '21D', '63D', '126D', 'SMA 20', 'SMA 50', 'SMA 200', 'MACD', 'RSI 14', 'RSI slope', 'Bollinger %B', 'Realised vol', 'Vol 20/60', 'Volume surge', 'Volume z', 'ATR %', '52w high', '52w low', 'Gap', 'Intraday range', '20d skew', 'Autocorrelation', 'Acceleration', 'Range position'].map((f) => `<span class="chip">${f}</span>`).join('')}
           </div>
         </div>
       </section>
       <section class="panel">
-        <div class="panel-head"><h2>Validation</h2><span class="panel-meta">honest by construction</span></div>
+        <div class="panel-head"><h2>Validation</h2><span class="panel-meta">walk-forward</span></div>
         <div class="panel-body">
-          <p class="prose" style="font-size:var(--text-sm)">Each ticker is split chronologically: 60% of samples trains the models, 20% tunes the ensemble weights and calibration, and the final 20% is never seen during fitting. The backtest trades only on that untouched tail, with 5-day windows that do not overlap.</p>
+          <p class="prose" style="font-size:var(--text-sm)">Weights and calibration come from three expanding-window folds: each fold trains only on the past and scores on the block that follows it, so no scoring sample was visible to the model that scored it. The final 20% of history is never used for fitting, weighting or calibration — only for the reported metrics and the backtest, which trades 5-day windows that do not overlap.</p>
           <dl class="stat-grid" style="margin-top:var(--space-4);grid-template-columns:repeat(2,1fr);border:1px solid var(--divider);border-radius:var(--radius-md);overflow:hidden">
             <div class="stat"><dt>Target</dt><dd>5-day return</dd></div>
-            <div class="stat"><dt>Refit</dt><dd>Per snapshot</dd></div>
+            <div class="stat"><dt>Folds</dt><dd>3 walk-forward</dd></div>
+            <div class="stat"><dt>Holdout</dt><dd>Final 20%</dd></div>
+            <div class="stat"><dt>Interval</dt><dd>Empirical 80%</dd></div>
             <div class="stat"><dt>Forecast</dt><dd>Damped drift</dd></div>
-            <div class="stat"><dt>Interval</dt><dd>80% cone</dd></div>
+            <div class="stat"><dt>Calibration</dt><dd>Per volatility regime</dd></div>
           </dl>
         </div>
       </section>
     </div>
+
+    <section class="panel" style="margin-top:var(--space-5)">
+      <div class="panel-head"><h2>Adaptive learning loop</h2><span class="panel-meta">runs while the site is open</span></div>
+      <div class="panel-body">
+        <p class="prose" style="font-size:var(--text-sm)">Forecasting does not stop when the first pass ends. A background engine works through the universe two tickers at a time, always taking whatever is stalest, and re-ranks the market on predicted return as results land. Opening a ticker jumps it to the front and serves the cached forecast, so a company page never waits on a cold model fit.</p>
+        <div class="flow" style="margin-top:var(--space-4)">
+          <div class="flow-step"><span class="n">01</span><div><strong>Train on arrival</strong><p>Every fresh bar becomes a training sample; the model refits per symbol on each new snapshot.</p></div></div>
+          <div class="flow-step"><span class="n">02</span><div><strong>Calibrate by regime</strong><p>Raw scores are mapped to expected returns separately in quiet and stressed volatility, shrunk toward the pooled estimate.</p></div></div>
+          <div class="flow-step"><span class="n">03</span><div><strong>Carry learning forward</strong><p>Ensemble weights, calibration and realised information coefficient are stored per symbol and blended into the next fit, so accuracy compounds across visits.</p></div></div>
+          <div class="flow-step"><span class="n">04</span><div><strong>Re-rank continuously</strong><p>Rankings refresh as forecasts complete, ranked by expected 21-day return weighted by model confidence.</p></div></div>
+        </div>
+      </div>
+    </section>
 
     <section class="panel" style="margin-top:var(--space-5)">
       <div class="panel-head"><h2>Signal construction</h2><span class="panel-meta">score 0–100</span></div>
@@ -1290,6 +1377,10 @@ function mountView() {
       th.addEventListener('click', activate);
       th.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); } });
     });
+    $('#screen-more')?.addEventListener('click', () => {
+      state.screener.limit = Infinity;
+      refreshScreenerRows();
+    });
     $('#screen-q')?.addEventListener('input', debounce((e) => {
       state.screener.q = e.target.value;
       refreshScreenerRows();
@@ -1346,6 +1437,7 @@ function mountForecastView() {
 }
 
 function mountStockView(symbol) {
+  engine.boost(symbol);
   mountPriceChart('stock-chart', symbol, { showMA: true });
   mountPriceChart('stock-forecast', symbol, { withForecast: true, showMA: false });
 
