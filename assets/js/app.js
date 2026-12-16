@@ -201,6 +201,15 @@ function updateScanUI() {
   $$('[data-engine-rate]').forEach((el) => { el.textContent = `${status.perMinute.toFixed(0)}/min`; });
   $$('[data-engine-adaptive]').forEach((el) => { el.textContent = fmtNumber(status.adaptive); });
   $$('[data-engine-queue]').forEach((el) => { el.textContent = fmtNumber(status.queued); });
+  $$('[data-scan-indexed]').forEach((el) => { el.textContent = fmtNumber(status.scanned); });
+  $$('[data-scan-queued]').forEach((el) => { el.textContent = fmtNumber(status.queued); });
+  $$('[data-scan-inflight]').forEach((el) => { el.textContent = fmtNumber(status.inFlight); });
+  $$('[data-scan-timeouts]').forEach((el) => { el.textContent = fmtNumber(status.timeouts); });
+  $$('[data-scan-reindexed]').forEach((el) => { el.textContent = fmtNumber(status.driftReindex); });
+  const scanState = $('#scan-state');
+  if (scanState) scanState.textContent = status.paused ? 'paused' : status.running ? 'running on this device' : 'idle';
+  const pauseBtn = $('#scan-pause');
+  if (pauseBtn) pauseBtn.textContent = status.paused ? 'Resume scan' : 'Pause scan';
 }
 function updateLiveMeta() {
   if (!state.index) return;
@@ -217,17 +226,22 @@ function updateLiveMeta() {
   if (railLabel) railLabel.textContent = session.open ? 'US market open' : session.label;
   if (railSub) railSub.textContent = `yfinance snapshot · ${updated}`;
   $$('[data-updated]').forEach((el) => { el.textContent = `Updated ${updated}`; });
-  const found = state.pipeline?.discovered;
+  const rawFound = Number(state.pipeline?.discovered);
+  const found = Number.isFinite(rawFound) ? Math.max(0, rawFound) : 0;
+  // The registry only ever grows, so never let a stale snapshot walk the
+  // discovery count backwards on screen.
+  state.discoveredMax = Math.max(state.discoveredMax || 0, found);
   $$('[data-discovery]').forEach((el) => {
     if (!found) { el.textContent = ''; return; }
     const when = state.pipeline.lastDiscovery ? timeAgo(state.pipeline.lastDiscovery) : '';
-    el.textContent = `${fmtNumber(found)} names discovered by the scan${when ? ` · last ${when}` : ''}`;
+    el.textContent = `${fmtNumber(state.discoveredMax)} names discovered by the scan${when ? ` · last ${when}` : ''}`;
   });
 }
 
 function startPolling() {
   clearInterval(state.pollTimer);
   state.pollTimer = setInterval(async () => {
+    if (document.hidden) return;
     updateLiveMeta();
     try {
       const status = await loadStatus();
@@ -243,7 +257,7 @@ function startPolling() {
         toast('New market snapshot applied');
       }
     } catch { /* offline is fine */ }
-  }, 45000);
+  }, 5000);
 
   setInterval(() => {
     const s = $('#live-session');
@@ -1243,6 +1257,24 @@ function viewSettings() {
       </div>
     </section>
 
+    <section class="panel" style="margin-bottom:var(--space-5)">
+      <div class="panel-head"><h2>Scan control</h2><span class="panel-meta" id="scan-state">running on this device</span></div>
+      <div class="panel-body">
+        <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-4)">The engine batches through the universe two tickers at a time, refilling its queue as forecasts expire and asking for newly discovered names every couple of minutes. Every forecast carries a seven-second ceiling, and every data read carries a twelve-second ceiling, so nothing can hang.</p>
+        <dl class="stat-grid" style="border:1px solid var(--divider);border-radius:var(--radius-md);overflow:hidden;margin-bottom:var(--space-4)">
+          <div class="stat"><dt>Indexed</dt><dd data-scan-indexed>0</dd></div>
+          <div class="stat"><dt>Queued</dt><dd data-scan-queued>0</dd></div>
+          <div class="stat"><dt>In flight</dt><dd data-scan-inflight>0</dd></div>
+          <div class="stat"><dt>Timeouts</dt><dd data-scan-timeouts>0</dd></div>
+          <div class="stat"><dt>Re-indexed</dt><dd data-scan-reindexed>0</dd></div>
+        </dl>
+        <div style="display:flex;flex-wrap:wrap;gap:var(--space-2)">
+          <button class="btn btn-sm" id="scan-pause" type="button">Pause scan</button>
+          <button class="btn btn-sm" id="scan-restart" type="button">Hard restart scan</button>
+        </div>
+      </div>
+    </section>
+
     <section class="panel">
       <div class="panel-head">
         <h2>Forecast cache</h2>
@@ -1276,6 +1308,27 @@ function viewSettings() {
           <button class="btn btn-sm" id="cs-more" type="button">Show all</button>
         </div>
         <p class="scan-status" style="margin-top:var(--space-4)">Stored locally in IndexedDB. Clearing it only affects this device; the published market data is untouched.</p>
+      </div>
+    </section>
+
+    <section class="panel" style="margin-top:var(--space-5)">
+      <div class="panel-head"><h2>About</h2><span class="panel-meta">app, privacy, terms</span></div>
+      <div class="panel-body">
+        <button class="btn btn-sm" id="about-toggle" type="button" aria-expanded="false" aria-controls="about-body">About Finanx</button>
+        <div id="about-body" hidden style="margin-top:var(--space-4)">
+          <p class="prose" style="font-size:var(--text-sm)">Finanx is an educational market research tool. It scores US equities with a small machine-learning ensemble that runs entirely in your browser, over price history published from yfinance. It is not a broker, it does not hold money, and it cannot place orders.</p>
+          <p style="margin-top:var(--space-3)"><a class="btn btn-sm" href="#/model">How Finanx works</a></p>
+
+          <h3 style="margin-top:var(--space-5)">Privacy policy</h3>
+          <p class="prose" style="font-size:var(--text-sm)">Last updated 16 December 2026. Finanx has no accounts, no sign-in and no server of its own. The app is served as static files from GitHub Pages, which may log the IP address and user agent of any request as part of normal web hosting.</p>
+          <p class="prose" style="font-size:var(--text-sm);margin-top:var(--space-3)">Everything you create stays on your device. Your watchlist, theme choice and cached forecasts are stored in your browser's local storage and IndexedDB, and are never uploaded. Forecasts are computed locally, so no price data or portfolio information leaves your browser.</p>
+          <p class="prose" style="font-size:var(--text-sm);margin-top:var(--space-3)">There are no analytics, advertising or tracking scripts, and no cookies are set by Finanx. Clearing your browser data, or using the clear button above, removes everything the app has stored. Market data is requested from the same GitHub Pages origin that serves the app.</p>
+
+          <h3 style="margin-top:var(--space-5)">Terms of service</h3>
+          <p class="prose" style="font-size:var(--text-sm)">Last updated 16 December 2026. By using Finanx you agree to these terms. Finanx is provided for information and education only. Nothing in the app is investment advice, a recommendation, or an offer to buy or sell any security, and no output should be relied on as the basis for a financial decision.</p>
+          <p class="prose" style="font-size:var(--text-sm);margin-top:var(--space-3)">Model output is statistical and can be wrong. Forecasts, scores, rankings and backtests are estimates built from historical data, they can be incomplete or delayed, and past performance does not indicate future results. You are responsible for your own decisions and for verifying any figure before acting on it.</p>
+          <p class="prose" style="font-size:var(--text-sm);margin-top:var(--space-3)">The app is provided "as is", without warranties of any kind, express or implied, including fitness for a particular purpose. To the fullest extent permitted by law, Finanx and its authors are not liable for any loss or damage arising from use of the app or reliance on its output. These terms are governed by the laws of England and Wales. Continued use after a change to these terms means you accept the updated version.</p>
+        </div>
       </div>
     </section>
   </div>`;
@@ -1380,6 +1433,29 @@ function mountSettings() {
     toast('Cached forecasts cleared from this device');
   });
 
+  $('#scan-pause')?.addEventListener('click', () => {
+    const next = !engine.status().paused;
+    engine.pause(next);
+    updateScanUI();
+    toast(next ? 'Scan paused' : 'Scan resumed');
+  });
+
+  $('#scan-restart')?.addEventListener('click', () => {
+    engine.hardReset();
+    updateScanUI();
+    toast('Scan restarted from a fresh batch');
+  });
+
+  $('#about-toggle')?.addEventListener('click', (e) => {
+    const body = $('#about-body');
+    if (!body) return;
+    const open = body.hidden;
+    body.hidden = !open;
+    e.currentTarget.setAttribute('aria-expanded', String(open));
+    e.currentTarget.textContent = open ? 'Hide about' : 'About Finanx';
+  });
+
+  updateScanUI();
   loadCacheRows();
   clearInterval(state.cacheTimer);
   state.cacheTimer = setInterval(loadCacheRows, 20000);

@@ -27,6 +27,8 @@ const TTL_MS = 12 * 60 * 60 * 1000; // a forecast expires after 12 hours
 const RETRY_BASE = 20000;         // first retry after a failed forecast
 const PARK_AFTER = 3;             // failures before a name is parked for an hour
 const DRIFT_SWEEP = 90_000;       // how often to re-check prices against forecasts
+const DISCOVERY_POLL = 120_000;   // how often to ask for a fresh batch of names
+const REFILL_AT = 8;              // top the queue back up when it runs this low
 
 let symbolsFn = () => [];
 let candidatesFn = async () => [];
@@ -55,7 +57,8 @@ let timeouts = 0;
 let driftReindex = 0;
 let batchIndex = 1;
 let lastDriftSweep = 0;
-let candidatesExhausted = false;
+let lastCandidatePoll = 0;
+let epoch = 0;
 let lastError = '';
 
 /* ---------------- adaptive state ---------------- */
@@ -145,15 +148,19 @@ function rebuildQueue() {
   emit('status');
 }
 
-/** Ask the app for more candidate symbols once the known pool is exhausted. */
+/**
+ * Ask the app for a fresh batch of names, at most once per DISCOVERY_POLL.
+ * Discovery never latches off: even after an empty answer the engine asks
+ * again later, so a new listing can join while the site stays open.
+ */
 async function pullCandidates() {
-  if (candidatesExhausted || typeof candidatesFn !== 'function') return;
+  if (typeof candidatesFn !== 'function') return;
+  const now = Date.now();
+  if (now - lastCandidatePoll < DISCOVERY_POLL) return;
+  lastCandidatePoll = now;
   try {
     const fresh = await candidatesFn(BATCH_SIZE);
-    if (!Array.isArray(fresh) || !fresh.length) {
-      candidatesExhausted = true;
-      return;
-    }
+    if (!Array.isArray(fresh) || !fresh.length) return;
     let added = 0;
     for (const sym of fresh) {
       if (typeof sym !== 'string') continue;
@@ -165,9 +172,31 @@ async function pullCandidates() {
       batchIndex += 1;
       emit('status');
     }
-  } catch {
-    candidatesExhausted = true;
-  }
+  } catch { /* network hiccup: try again at the next poll */ }
+}
+
+/** Names that are unforecasted or past their twelve-hour expiry, stalest first. */
+function dueNames() {
+  const now = Date.now();
+  return universe().filter((sym) => {
+    if (parked(sym)) return false;
+    const seen = lastRun.get(sym);
+    return seen === undefined || now - seen > TTL_MS;
+  });
+}
+
+/** Top the working set back up without throwing away the names already queued. */
+function refillQueue() {
+  if (queue.length >= REFILL_AT) return false;
+  const inQueue = new Set(queue);
+  const next = dueNames()
+    .filter((sym) => !inQueue.has(sym))
+    .sort((a, b) => priorityOf(a) - priorityOf(b))
+    .slice(0, BATCH_SIZE);
+  if (!next.length) return false;
+  queue.push(...next);
+  emit('status');
+  return true;
 }
 
 /** Drop cached forecasts whose underlying price has moved too far. */
@@ -199,6 +228,7 @@ function sweepDrift() {
 
 async function runOne(symbol) {
   inFlight++;
+  const startedEpoch = epoch;
   const price = priceFn(symbol);
   try {
     const result = await analyzeSymbol(
@@ -208,6 +238,8 @@ async function runOne(symbol) {
       { price, timeout: FORECAST_TIMEOUT, fresh: forced.has(symbol) },
     );
     forced.delete(symbol);
+    // A hard restart throws away anything that was already in flight.
+    if (startedEpoch !== epoch) return;
     if (result) {
       const priced = Number.isFinite(price) ? { ...result, quotePriceAt: price } : result;
       results.set(symbol, priced);
@@ -219,6 +251,7 @@ async function runOne(symbol) {
       rankDirty = true;
     }
   } catch (error) {
+    if (startedEpoch !== epoch) return;
     const message = error && error.message ? error.message : 'failed';
     lastError = message;
     if (message === 'timeout' || message === 'history timeout') timeouts++;
@@ -262,16 +295,12 @@ async function loop() {
       continue;
     }
     sweepDrift();
+    refillQueue();
     if (!queue.length) {
-      const names = universe();
-      const fresh = names.some((sym) => !parked(sym) && (!lastRun.has(sym) || Date.now() - lastRun.get(sym) > TTL_MS));
-      if (fresh) {
-        rebuildQueue();
-      } else {
-        await pullCandidates();
-        const pulled = extra.size > 0 && [...extra].some((sym) => !lastRun.has(sym));
-        if (pulled) rebuildQueue();
-      }
+      await pullCandidates();
+      const pulled = extra.size > 0 && [...extra].some((sym) => !lastRun.has(sym));
+      if (dueNames().length) rebuildQueue();
+      else if (pulled) rebuildQueue();
       maybeRank();
       await wait(IDLE_WAIT);
       continue;
@@ -299,7 +328,7 @@ export const engine = {
     if (typeof fundamentals === 'function') fundamentalsFn = fundamentals;
     else if (fundamentals) fundamentalsFn = () => fundamentals;
     if (typeof priceOf === 'function') priceFn = priceOf;
-    if (typeof candidates === 'function') { candidatesFn = candidates; candidatesExhausted = false; }
+    if (typeof candidates === 'function') { candidatesFn = candidates; lastCandidatePoll = 0; }
   },
 
   start() {
@@ -329,6 +358,29 @@ export const engine = {
     const idx = queue.indexOf(symbol);
     if (idx > -1) queue.splice(idx, 1);
     queue.unshift(symbol);
+    emit('status');
+  },
+
+  /**
+   * Hard stop: drop the current batch on the floor, clear every cooldown and
+   * start discovery again from scratch. Cached forecasts are kept.
+   */
+  hardReset() {
+    epoch += 1;
+    queue.length = 0;
+    failures.clear();
+    forced.clear();
+    boosted.clear();
+    lastCandidatePoll = 0;
+    lastDriftSweep = 0;
+    batchIndex = 1;
+    forecasts = 0;
+    timeouts = 0;
+    driftReindex = 0;
+    lastError = '';
+    paused = false;
+    startedAt = Date.now();
+    rebuildQueue();
     emit('status');
   },
 
@@ -393,6 +445,7 @@ export const engine = {
       timeouts,
       driftReindex,
       discovered: extra.size,
+      epoch,
       lastError,
       ttlHours: TTL_MS / 3_600_000,
     };

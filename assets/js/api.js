@@ -11,12 +11,23 @@ const analysisCache = new Map();
 const inflight = new Map();
 let version = '0';
 export const FORECAST_TIMEOUT = 7000;
+export const LOAD_TIMEOUT = 12000;
 
-export async function fetchJSON(path, { bust = false } = {}) {
+/** Every network read has a ceiling, so a stalled request can never wedge a page. */
+export async function fetchJSON(path, { bust = false, timeout = LOAD_TIMEOUT } = {}) {
   const url = `${path}${bust ? `${path.includes('?') ? '&' : '?'}v=${version}` : ''}`;
-  const res = await fetch(url, { cache: bust ? 'no-cache' : 'default' });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-  return res.json();
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeout) : null;
+  try {
+    const res = await fetch(url, { cache: bust ? 'no-cache' : 'default', signal: controller?.signal });
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    return await res.json();
+  } catch (error) {
+    if (controller?.signal.aborted) throw new Error('load timeout');
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function loadIndex({ bust = false } = {}) {
@@ -37,7 +48,7 @@ export async function loadFundamentals({ bust = false } = {}) {
 export async function loadHistory(symbol) {
   if (historyCache.has(symbol)) return historyCache.get(symbol);
   const file = symbol.replace('^', '_');
-  const raw = await fetchJSON(`${DATA}history/${file}.json`, { bust: true });
+  const raw = await fetchJSON(`${DATA}history/${file}.json`, { bust: true, timeout: 9000 });
   const bars = {
     symbol: raw.symbol || symbol,
     dates: raw.dates,

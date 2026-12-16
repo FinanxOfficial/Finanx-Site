@@ -50,16 +50,28 @@ async function withStore(mode, run) {
   const db = await openDb();
   if (!db) return null;
   return new Promise((resolve) => {
+    let settled = false;
+    let output = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(guard);
+      resolve(value);
+    };
+    // A wedged IndexedDB transaction must never hold a forecast hostage.
+    const guard = setTimeout(() => {
+      memoryOnly = true;
+      finish(output);
+    }, 4000);
     let tx;
     try {
       tx = db.transaction(STORE, mode);
     } catch {
       memoryOnly = true;
-      resolve(null);
+      finish(null);
       return;
     }
     const store = tx.objectStore(STORE);
-    let output = null;
     try {
       const request = run(store);
       if (request) request.onsuccess = () => { output = request.result; };
@@ -67,9 +79,9 @@ async function withStore(mode, run) {
     } catch {
       output = null;
     }
-    tx.oncomplete = () => resolve(output);
-    tx.onerror = () => resolve(null);
-    tx.onabort = () => resolve(null);
+    tx.oncomplete = () => finish(output);
+    tx.onerror = () => finish(null);
+    tx.onabort = () => finish(null);
   });
 }
 
