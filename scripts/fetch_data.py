@@ -13,6 +13,7 @@ import json
 import math
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -113,7 +114,8 @@ def write_json(path: Path, payload):
     return path.stat().st_size
 
 
-def build_frames(symbols):
+def download_batch(symbols):
+    """One batched download; returns {symbol: frame} for whatever came back."""
     frames = {}
     if not symbols:
         return frames
@@ -134,6 +136,19 @@ def build_frames(symbols):
         df = frame_from_batch(raw, sym)
         if df is not None and len(df) > 60:
             frames[sym] = df
+    return frames
+
+
+def build_frames(symbols):
+    # Yahoo occasionally drops a ticker from a large batch, so retry the gaps.
+    frames = download_batch(symbols)
+    for attempt in range(2):
+        missing = [sym for sym in symbols if sym not in frames]
+        if not missing:
+            break
+        print(f"retrying {len(missing)} missing series: {' '.join(missing)}", file=sys.stderr)
+        time.sleep(2 + attempt * 2)
+        frames.update(download_batch(missing))
     return frames
 
 
