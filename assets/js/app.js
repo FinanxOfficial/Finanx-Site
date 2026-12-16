@@ -53,6 +53,7 @@ async function boot() {
         updateScanUI();
       }
     });
+    loadStatus().then((status) => { state.pipeline = status; updateLiveMeta(); }).catch(() => {});
     startPolling();
     registerServiceWorker();
   } catch (error) {
@@ -216,6 +217,12 @@ function updateLiveMeta() {
   if (railLabel) railLabel.textContent = session.open ? 'US market open' : session.label;
   if (railSub) railSub.textContent = `yfinance snapshot · ${updated}`;
   $$('[data-updated]').forEach((el) => { el.textContent = `Updated ${updated}`; });
+  const found = state.pipeline?.discovered;
+  $$('[data-discovery]').forEach((el) => {
+    if (!found) { el.textContent = ''; return; }
+    const when = state.pipeline.lastDiscovery ? timeAgo(state.pipeline.lastDiscovery) : '';
+    el.textContent = `${fmtNumber(found)} names discovered by the scan${when ? ` · last ${when}` : ''}`;
+  });
 }
 
 function startPolling() {
@@ -224,6 +231,8 @@ function startPolling() {
     updateLiveMeta();
     try {
       const status = await loadStatus();
+      state.pipeline = status;
+      updateLiveMeta();
       if (state.index && status.generatedAt && status.generatedAt !== state.index.generatedAt) {
         const fresh = await loadIndex({ bust: true });
         state.index = fresh;
@@ -418,7 +427,8 @@ function viewMarkets() {
       <div>
         <p class="eyebrow">US equities · ${esc(session.label)}</p>
         <h1>Market overview</h1>
-        <p class="view-sub">Hybrid ML scores on ${d.stocks.length} US equities, with the universe widening on every data refresh. Models run on your device and keep forecasting in the background.</p>
+        <p class="view-sub">Hybrid ML scores on ${d.stocks.length} US equities. The scan finds new names on every data refresh, and the models keep forecasting on your device.</p>
+        <p class="view-sub" data-discovery style="color:var(--text-faint);font-size:var(--text-xs)"></p>
       </div>
       <div class="view-actions">
         <span class="chip" id="scan-chip" data-tone="amber">${engine.status().running ? 'Engine live' : 'Models ready'}</span>
