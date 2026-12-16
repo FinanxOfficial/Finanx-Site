@@ -1,0 +1,38 @@
+name: Refresh quotes
+
+on:
+  schedule:
+    # Every 30 minutes through the US session (13:30–21:00 UTC).
+    - cron: '*/30 13-21 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: data-refresh
+  cancel-in-progress: false
+
+jobs:
+  quotes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install --quiet yfinance pandas
+      - name: Refresh quotes, scores and breadth
+        run: python scripts/fetch_data.py --lite
+      - name: Commit snapshot
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/index.json data/status.json
+          if git diff --cached --quiet; then
+            echo "no change"
+          else
+            git commit -m "chore(data): refresh quotes"
+            git push
+          fi
