@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: '3.11'
           cache: pip
-      - run: pip install --quiet yfinance pandas
+      - run: pip install --quiet -r requirements.txt
       - name: Refresh quotes, scores and breadth
         run: python scripts/fetch_data.py --lite
       - name: Commit snapshot
