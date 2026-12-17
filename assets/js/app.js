@@ -13,7 +13,7 @@ import { pruneForecasts, listForecasts, clearForecasts, TTL_MS } from './cache.j
 import engine from './engine.js';
 import { ABOUT, PRIVACY, TERMS, UPDATED } from './legal.js';
 import {
-  newSession, loadSessions, saveSessions, renderMarkdown, callZai, DEFAULT_MODEL,
+  newSession, loadSessions, saveSessions, renderMarkdown, callZai, streamZai, DEFAULT_MODEL,
 } from './chat.js';
 import { ZAI_KEY, ZAI_KEYS, ZAI_MODEL } from './config.js';
 
@@ -30,7 +30,7 @@ function hasAssistant() {
   return ASSISTANT_KEYS.length > 0;
 }
 
-async function askZai({ messages, timeout = 45000, thinking = 'auto' }) {
+async function askZai({ messages, timeout = 45000, thinking = 'auto', onDelta = null, onReset = null }) {
   if (!ASSISTANT_KEYS.length) throw new Error('no key');
   const start = keyCursor++ % ASSISTANT_KEYS.length;
   let lastError = null;
@@ -38,12 +38,16 @@ async function askZai({ messages, timeout = 45000, thinking = 'auto' }) {
     const key = ASSISTANT_KEYS[(start + i) % ASSISTANT_KEYS.length];
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
+        if (typeof onDelta === 'function') {
+          return await streamZai({ key, model: state.assistant.model, messages, timeout, onDelta });
+        }
         return await callZai({ key, model: state.assistant.model, messages, timeout, thinking });
       } catch (error) {
         lastError = error;
-        const retryable = /429|overloaded|1305|fetch|network|cors/i.test(error.message || '');
+        const retryable = /429|overloaded|1305|rate limit|fetch|network|cors/i.test(error.message || '');
         if (!retryable || attempt === 2) break;
-        await new Promise((resolve) => setTimeout(resolve, 900 * (attempt + 1) + Math.random() * 400));
+        if (typeof onReset === 'function') onReset();
+        await new Promise((resolve) => setTimeout(resolve, 1200 * (attempt + 1) * 1.6 + Math.random() * 500));
       }
     }
   }
@@ -63,6 +67,9 @@ const state = {
   timers: [],
   settings: { q: '', limit: 40 },
   cacheRows: null,
+  discoverTab: 'foryou',
+  briefBusy: false,
+  briefRetryAt: 0,
   news: null,
   discoveredMax: 0,
   chat: { sessions: [], activeId: null, busy: false, editing: null, sidebar: null },
@@ -225,13 +232,38 @@ const debouncedStreamRefresh = streamScheduler(() => {
 /* Live status                                                        */
 /* ------------------------------------------------------------------ */
 
+let lastBriefRanks = -1;
+let lastBriefAt = 0;
+
+function refreshBriefPanel(status) {
+  if (state.route.name !== 'markets' || !state.index) return;
+  const body = document.querySelector('#brief-body');
+  if (!body) return;
+  const stamp = document.querySelector('#brief-stamp');
+  const aiShown = stamp && /written by Z\.AI|Z\.AI busy|Z\.AI unavailable|writing with/.test(stamp.textContent || '');
+  if (status.ranks === lastBriefRanks && Date.now() - lastBriefAt < 20000) return;
+  if (aiShown) return;
+  lastBriefRanks = status.ranks;
+  lastBriefAt = Date.now();
+  const hero = briefCallHtml();
+  const existing = body.querySelector('.brief-call');
+  if (hero && existing) existing.outerHTML = hero;
+  else if (hero) body.insertAdjacentHTML('afterbegin', hero);
+  const text = document.querySelector('#brief-text');
+  if (text && !text.querySelector('.brief-note')) {
+    text.innerHTML = renderMarkdown(localBriefing(), knownTicker);
+    ensureBriefToggle();
+  }
+}
+
 function updateScanUI() {
   const status = engine.status();
-  const pct = status.universe ? Math.round((status.scanned / status.universe) * 100) : 0;
-  const warming = status.running && status.scanned < status.universe;
+  const done = Math.max(status.processed || 0, status.scanned || 0);
+  const pct = status.universe ? Math.min(100, Math.round((done / status.universe) * 100)) : 0;
+  const warming = status.running && done < status.universe;
   $$('[data-scan-text]').forEach((el) => {
     el.textContent = warming
-      ? `Forecasting ${fmtNumber(status.scanned)}/${fmtNumber(status.universe)}`
+      ? `Forecasting ${fmtNumber(done)}/${fmtNumber(status.universe)}`
       : status.running
         ? `Rescanning · pass ${fmtNumber(status.batchIndex)}`
         : `${fmtNumber(status.universe)} tickers forecast`;
@@ -244,10 +276,11 @@ function updateScanUI() {
   $$('[data-engine-rate]').forEach((el) => { el.textContent = `${status.perMinute.toFixed(0)}/min`; });
   $$('[data-engine-adaptive]').forEach((el) => { el.textContent = fmtNumber(status.adaptive); });
   $$('[data-engine-queue]').forEach((el) => { el.textContent = fmtNumber(status.queued); });
-  $$('[data-scan-indexed]').forEach((el) => { el.textContent = fmtNumber(status.scanned); });
+  $$('[data-scan-indexed]').forEach((el) => { el.textContent = fmtNumber(done); });
   $$('[data-scan-queued]').forEach((el) => { el.textContent = fmtNumber(status.queued); });
   $$('[data-scan-inflight]').forEach((el) => { el.textContent = fmtNumber(status.inFlight); });
   $$('[data-scan-timeouts]').forEach((el) => { el.textContent = fmtNumber(status.timeouts); });
+  refreshBriefPanel(status);
   $$('[data-scan-reindexed]').forEach((el) => { el.textContent = fmtNumber(status.driftReindex); });
   const scanState = $('#scan-state');
   if (scanState) scanState.textContent = status.paused ? 'paused' : status.running ? 'running on this device' : 'idle';
@@ -1754,7 +1787,14 @@ function mountView() {
   }
 
   if (route.name === 'markets') {
-    $('#brief-refresh')?.addEventListener('click', () => ensureAiBriefing(true));
+    $('#brief-follow')?.addEventListener('click', () => startBriefFollowUp());
+    $('#brief-more')?.addEventListener('click', () => {
+      const text = $('#brief-text');
+      if (!text) return;
+      text.classList.toggle('is-clamped');
+      ensureBriefToggle();
+    });
+    ensureBriefToggle();
     ensureAiBriefing();
   }
 
@@ -1984,31 +2024,20 @@ function localBriefing() {
   if (!state.index) return '';
   const b = f.b;
   const dir = f.spy && f.spy.changePct >= 0 ? 'higher' : 'lower';
-  const leaders = f.gainers.map((s) => `$${s.symbol} ${fmtPct(s.changePct)}`).join(', ');
-  const laggards = f.losers.map((s) => `$${s.symbol} ${fmtPct(s.changePct)}`).join(', ');
+  const leaders = f.gainers.slice(0, 2).map((s) => `$${s.symbol} ${fmtPct(s.changePct)}`).join(' and ');
   const sectorLine = f.sectors.length
-    ? `${f.sectors[0].name} leads at ${fmtPct(f.sectors[0].changePct)}, while ${f.sectors[f.sectors.length - 1].name} lags at ${fmtPct(f.sectors[f.sectors.length - 1].changePct)}.`
+    ? `${f.sectors[0].name} leads at ${fmtPct(f.sectors[0].changePct)} while ${f.sectors[f.sectors.length - 1].name} lags.`
     : '';
-  const pickLine = f.picks.length
-    ? f.picks.map((p) => {
-      const exp = Number.isFinite(p.exp21) ? ` with a 21-day expected move of ${fmtPct(p.exp21 * 100, 1)}` : '';
-      return `**$${p.symbol}** scores ${Math.round(p.score)}${exp}`;
-    }).join('; ')
-    : 'The ensemble is still working through the universe, so ranked ideas land shortly';
-  const first = f.indices[0];
-
-  return [
-    `The tape is trading ${dir}. ${f.spy ? `The ${f.spy.name} is ${fmtPct(f.spy.changePct)} at ${fmtIndex(f.spy.price)}` : 'Index data is loading'}, with ${b.advancers || 0} names advancing against ${b.decliners || 0} declining across the ${b.universe || f.d.stocks.length} equities Finanx tracks. ${Math.round(b.above50dma || 0)}% sit above their 50-day average, so the trend backdrop is ${(b.above50dma || 0) >= 55 ? 'constructive' : (b.above50dma || 0) >= 45 ? 'mixed' : 'defensive'}.`,
-    ``,
-    `**Session leaders.** ${leaders || 'No clear leaders yet'}. **Laggards.** ${laggards || 'No clear laggards yet'}. ${sectorLine}`,
-    ``,
-    `**What the models like.** ${pickLine}. Rankings refresh as the background engine finishes each forecast, and every name links straight to its cached page.`,
-    ``,
-    `**What to watch.** ${first ? `${first.name} at ${fmtPct(first.changePct)} sets the tone; ` : ''}breadth is the swing factor — if advancers hold above decliners the move usually carries into the close. Forecasts are statistical ranges, not promises, so size positions accordingly.`,
-  ].join('\n');
+  const pick = briefPick();
+  const open = pick
+    ? `The model's strongest idea today is **$${pick.symbol}**, scoring ${Math.round(pick.score)} with a 21-day expected move of ${Number.isFinite(pick.exp21) ? fmtPct(pick.exp21 * 100, 1) : 'n/a'}. A sensible position is ${pick.size}% of a diversified book, not a concentrated bet.`
+    : 'The ensemble is still working through the universe, so ranked ideas land shortly.';
+  const tape = `The tape is trading ${dir}. ${f.spy ? `The ${f.spy.name} is ${fmtPct(f.spy.changePct)} at ${fmtIndex(f.spy.price)}` : 'Index data is loading'}, with ${b.advancers || 0} names advancing against ${b.decliners || 0} declining and ${Math.round(b.above50dma || 0)}% above their 50-day average. ${leaders ? `Session leaders include ${leaders}. ` : ''}${sectorLine}`;
+  const risk = 'The risk is breadth: if advancers roll over, single-name strength rarely holds. Sizes are guidance, and forecasts are ranges rather than promises.';
+  return [open, '', tape, '', risk].join('\n');
 }
 
-const BRIEF_KEY = 'finanx.brief.v1';
+const BRIEF_KEY = 'finanx.brief.v2';
 
 function readBriefCache() {
   try {
@@ -2041,14 +2070,103 @@ function briefingContext() {
   ].join('\n');
 }
 
+function briefPick() {
+  const f = briefingFacts();
+  const p = f.picks[0];
+  if (!p) return null;
+  const score = Number(p.score) || 0;
+  const size = score >= 72 ? 4 : score >= 64 ? 3 : 2;
+  return { ...p, size, name: stock(p.symbol)?.name || p.symbol };
+}
+
+function briefSummaryText() {
+  const el = document.querySelector('#brief-text');
+  if (!el) return briefingText();
+  const clone = el.cloneNode(true);
+  clone.querySelectorAll('.brief-note').forEach((node) => node.remove());
+  const blocks = [...clone.querySelectorAll('p, li')]
+    .map((node) => node.textContent.trim())
+    .filter(Boolean);
+  const text = (blocks.length ? blocks.join('\n\n') : clone.textContent.trim()).trim();
+  return text || briefingText();
+}
+
+function startBriefFollowUp() {
+  const summary = briefSummaryText();
+  const session = newSession('Briefing follow up');
+  session.messages.push({
+    role: 'user',
+    content: `Here is today's Finanx briefing:\n\n${summary}\n\nWhat should I watch from here?`,
+  });
+  state.chat.sessions.unshift(session);
+  state.chat.activeId = session.id;
+  saveSessions(state.chat.sessions);
+  if (location.hash === '#/assistant') render();
+  else location.hash = '#/assistant';
+  window.setTimeout(() => requestReply(session), 120);
+}
+
+function briefToggleHtml() {
+  return `<button class="link-btn brief-more" id="brief-more" type="button">Show full text</button>`;
+}
+
+function briefCallHtml() {
+  const pick = briefPick();
+  if (!pick) return '';
+  const exp = Number.isFinite(pick.exp21) ? fmtPct(pick.exp21 * 100, 1) : '—';
+  return `<div class="brief-call">
+    <div class="brief-call-main">
+      <span class="brief-call-label">Top model pick</span>
+      <a class="brief-call-sym" href="#/stock/${esc(pick.symbol)}">$${esc(pick.symbol)}</a>
+      <span class="brief-call-name">${esc(pick.name)}</span>
+    </div>
+    <dl class="brief-call-stats">
+      <div><dt>Score</dt><dd>${Math.round(pick.score)}</dd></div>
+      <div><dt>30d view</dt><dd class="${pctClass(pick.exp21)}">${exp}</dd></div>
+      <div><dt>Suggested size</dt><dd>${pick.size}%</dd></div>
+    </dl>
+    <p class="brief-call-note">Position size is guidance for a diversified book, not a recommendation to concentrate.</p>
+  </div>`;
+}
+
+function ensureBriefToggle() {
+  const text = document.querySelector('#brief-text');
+  const more = document.querySelector('#brief-more');
+  if (!text || !more) return;
+  const overflows = text.scrollHeight - text.clientHeight > 4;
+  more.hidden = !overflows && text.classList.contains('is-clamped');
+  if (!text.classList.contains('is-clamped')) more.hidden = true;
+  more.textContent = text.classList.contains('is-clamped') ? 'Show full text' : 'Show less';
+}
+
+function paintBriefText(text, { note = '' } = {}) {
+  const target = document.querySelector('#brief-text');
+  if (!target) return;
+  target.classList.add('is-clamped');
+  target.innerHTML = renderMarkdown(text, knownTicker) + note;
+  ensureBriefToggle();
+}
+
 async function ensureAiBriefing(force = false) {
   if (!hasAssistant() || !state.index) return;
   const cached = readBriefCache();
-  if (!force && cached && cached.stamp === state.index.generatedAt && cached.text) return;
-  const body = $('#brief-body');
-  if (body) body.setAttribute('data-busy', 'true');
-  const stampBusy = $('#brief-stamp');
+  const hasCache = cached && cached.stamp === state.index.generatedAt && cached.text;
+  if (!force && hasCache) {
+    paintBriefText(cached.text);
+    const stamp = document.querySelector('#brief-stamp');
+    if (stamp) stamp.textContent = 'written by Z.AI';
+    return;
+  }
+  if (state.briefBusy) return;
+  if (!force && Date.now() < (state.briefRetryAt || 0)) return;
+  const body = document.querySelector('#brief-body');
+  if (!body) return;
+  state.briefBusy = true;
+  body.setAttribute('data-busy', 'true');
+  const stampBusy = document.querySelector('#brief-stamp');
   if (stampBusy) stampBusy.textContent = 'writing with Z.AI…';
+  const pick = briefPick();
+  const sizeNote = pick ? `The model ranks $${pick.symbol} highest today. Suggested position size is ${pick.size}% of a diversified book.` : '';
   try {
     const text = await askZai({
       timeout: 30000,
@@ -2056,45 +2174,46 @@ async function ensureAiBriefing(force = false) {
       messages: [
         {
           role: 'system',
-          content: 'You are Finanx Assistant, an equity market analyst writing the opening briefing inside a research app. Use the supplied snapshot only. Write 150 to 220 words in markdown with two or three short paragraphs and one bulleted list of three ideas. Bold tickers like **$NVDA** on first mention. Be specific with numbers, name the drivers, and end with one risk. No disclaimers beyond a short clause, no headings, no emoji.',
+          content: 'You are Finanx Assistant, an equity market analyst writing the compact opening briefing inside a research app. Use the supplied snapshot only. Write 90 to 120 words in two short paragraphs, no headings and no bullet lists. Open with the single strongest idea from the model rankings and the suggested position size as a percentage of a diversified book. Never invent share counts or dollar allocations. Then the market backdrop and one concrete risk. Bold every ticker like **$NVDA**. Be specific with numbers from the snapshot. No disclaimers beyond a short closing clause.',
         },
-        { role: 'user', content: `Write today's market briefing from this snapshot.\n\n${briefingContext()}` },
+        { role: 'user', content: `Write today's compact briefing from this snapshot. ${sizeNote}\n\n${briefingContext()}` },
       ],
     });
     try {
       localStorage.setItem(BRIEF_KEY, JSON.stringify({ stamp: state.index.generatedAt, text }));
     } catch { /* storage full */ }
-    const target = $('#brief-body');
-    if (target) {
-      target.innerHTML = renderMarkdown(text);
-      const stamp = $('#brief-stamp');
-      if (stamp) stamp.textContent = 'written by Z.AI';
-      target.querySelector('.brief-note')?.remove();
-    }
+    const stamp = document.querySelector('#brief-stamp');
+    if (stamp) stamp.textContent = 'written by Z.AI';
+    paintBriefText(text);
+    state.briefRetryAt = 0;
   } catch (error) {
-    const busy = /429|overloaded|1305|timed out/i.test(error?.message || '');
-    const stamp = $('#brief-stamp');
+    const busy = /429|overloaded|1305|rate limit|timed out/i.test(error?.message || '');
+    const stamp = document.querySelector('#brief-stamp');
     if (stamp) stamp.textContent = busy ? 'Z.AI busy' : 'Z.AI unavailable';
-    const target = $('#brief-body');
-    if (target && !target.querySelector('.brief-note')) {
-      target.insertAdjacentHTML('beforeend', `<p class="brief-note">${busy ? 'Z.AI is busy right now, so this is the on-device summary.' : 'Z.AI could not be reached just now, so this is the on-device summary.'} Use Rewrite with AI to try again.</p>`);
-    }
+    const note = `<p class="brief-note">${busy ? 'Z.AI is busy right now, so this is the on-device summary.' : 'Z.AI could not be reached just now, so this is the on-device summary.'}</p>`;
+    const target = document.querySelector('#brief-text');
+    if (target && !target.querySelector('.brief-note')) target.insertAdjacentHTML('beforeend', note);
+    state.briefRetryAt = Date.now() + 4 * 60 * 1000;
   } finally {
-    const bodyNow = $('#brief-body');
-    if (bodyNow) bodyNow.removeAttribute('data-busy');
+    state.briefBusy = false;
+    body.removeAttribute('data-busy');
   }
 }
 
 function briefingPanelHtml() {
-  return `<section class="panel assistant-panel" aria-labelledby="brief-title">
+  return `<section class="panel assistant-panel brief-panel" aria-labelledby="brief-title">
     <div class="panel-head">
       <h2 id="brief-title">Finanx Assistant</h2>
       <span class="panel-meta" id="brief-stamp">${hasAssistant() ? 'market briefing' : 'on-device summary'}</span>
     </div>
-    <div class="panel-body brief-body" id="brief-body">${renderMarkdown(briefingText())}</div>
+    <div class="panel-body brief-body" id="brief-body">
+      ${briefCallHtml()}
+      <div class="brief-text is-clamped" id="brief-text">${renderMarkdown(briefingText(), knownTicker)}</div>
+      ${briefToggleHtml()}
+    </div>
     <div class="panel-foot">
-      <a class="btn btn-sm btn-primary" href="#/assistant">Open assistant</a>
-      ${hasAssistant() ? `<button class="btn btn-sm" id="brief-refresh" type="button">Rewrite with AI</button>` : ''}
+      <button class="btn btn-sm btn-primary" id="brief-follow" type="button">Follow up</button>
+      <span class="panel-foot-note">Opens a chat with this briefing</span>
     </div>
   </section>`;
 }
@@ -2110,15 +2229,31 @@ function scoredList() {
     .filter((x) => x.a && Number.isFinite(x.a.score));
 }
 
-function discoverRowHtml(row) {
+function discoverCardHtml(row, reason = '') {
   const { s, a } = row;
-  return `<a class="pick-row" href="#/stock/${esc(s.symbol)}">
-    <span class="psym">${esc(s.symbol)}</span>
-    <span class="pname">${esc(s.name)}</span>
-    <span class="pscore">${Math.round(a.score)}</span>
-    <span class="pfc ${pctClass(a.exp21)}">${fmtPct(a.exp21 * 100, 1)}</span>
-    ${signalBadge(a.signal)}
+  const score = a && Number.isFinite(a.score) ? Math.round(a.score) : null;
+  const exp = a && Number.isFinite(a.exp21) ? fmtPct(a.exp21 * 100, 1) : null;
+  return `<a class="watch-card disc-card" href="#/stock/${esc(s.symbol)}">
+    <div class="top">
+      <div style="min-width:0">
+        <div class="sym">${esc(s.symbol)}</div>
+        <div class="nm">${esc(s.name)}</div>
+      </div>
+      ${score === null ? '' : `<span class="disc-score" title="Model score">${score}</span>`}
+    </div>
+    <div class="px">$${fmtPrice(s.price)} ${deltaEl(s.changePct)}</div>
+    <div class="spark">${sparkline(s.spark, { width: 220, height: 34 })}</div>
+    <div class="foot">
+      ${signalBadge(a ? a.signal : 'scan')}
+      <span class="disc-exp ${a && a.exp21 >= 0 ? 'up' : a ? 'down' : ''}">${exp ? `30d ${exp}` : 'scoring…'}</span>
+    </div>
+    ${reason ? `<p class="disc-reason">${esc(reason)}</p>` : ''}
   </a>`;
+}
+
+function discGridHtml(rows, empty, reasonOf = null) {
+  if (!rows.length) return `<p class="disc-empty">${esc(empty)}</p>`;
+  return `<div class="watch-grid stagger">${rows.map((row) => discoverCardHtml(row, reasonOf ? reasonOf(row) : '')).join('')}</div>`;
 }
 
 function scanPanelHtml() {
@@ -2159,8 +2294,23 @@ function discoverCacheHtml() {
   }).join('')}</div>`;
 }
 
+const DISCOVER_TABS = [
+  ['foryou', 'For you'],
+  ['today', 'Today'],
+  ['ideas', 'Ideas'],
+  ['news', 'News'],
+  ['scanner', 'Scanner'],
+];
+
+function discoverTabsHtml(active) {
+  return `<div class="disc-tabs" role="tablist" aria-label="Discover sections">
+    ${DISCOVER_TABS.map(([id, label]) => `<button class="disc-tab" type="button" role="tab" data-discover-tab="${id}" aria-selected="${id === active ? 'true' : 'false'}">${label}</button>`).join('')}
+  </div>`;
+}
+
 function viewDiscover() {
   if (!state.index) return '';
+  const d = state.index;
   const scored = scoredList().sort((x, y) => y.a.score - x.a.score);
   const recommended = scored.slice(0, 6);
   const opportunities = scored
@@ -2171,12 +2321,63 @@ function viewDiscover() {
     .slice(0, 6);
   const sectors = new Set([...state.watch].map((sym) => stock(sym)?.sector).filter(Boolean));
   const forYou = scored.filter(({ s }) => sectors.has(s.sector) && !state.watch.has(s.symbol)).slice(0, 6);
+  const priced = (d.stocks || []).filter((s) => Number.isFinite(s.changePct));
+  const gainers = [...priced].sort((a, b) => b.changePct - a.changePct).slice(0, 4);
+  const losers = [...priced].sort((a, b) => a.changePct - b.changePct).slice(0, 4);
+  const sectorRows = [...(d.sectors || [])].sort((a, b) => (b.changePct || 0) - (a.changePct || 0));
+  const active = state.discoverTab || 'foryou';
 
-  const section = (id, title, meta, rows, empty, cols = false) => `
-    <section class="panel" aria-labelledby="${id}">
-      <div class="panel-head"><h2 id="${id}">${title}</h2><span class="panel-meta">${meta}</span></div>
-      ${rows.length ? `<div class="pick-list ${cols ? 'pick-cols' : ''}">${rows.map(discoverRowHtml).join('')}</div>` : `<div class="panel-body"><p class="scan-status" data-note>${empty}</p></div>`}
+  const section = (title, meta, body) => `
+    <section class="disc-section" aria-labelledby="disc-${esc(title.toLowerCase().replace(/\s+/g, '-'))}">
+      <div class="disc-head">
+        <h2 id="disc-${esc(title.toLowerCase().replace(/\s+/g, '-'))}">${esc(title)}</h2>
+        ${meta ? `<span class="disc-meta">${esc(meta)}</span>` : ''}
+      </div>
+      ${body}
     </section>`;
+
+  const forYouBody = forYou.length
+    ? discGridHtml(forYou, '', ({ s }) => `${s.sector ? `${s.sector} · you follow` : 'A fresh idea'}`)
+    : `<div class="disc-hero">
+        <h3>Make this yours</h3>
+        <p>Star a few tickers and Discover fills with ideas from those sectors, screened by the same model that ranks the market.</p>
+        <a class="btn btn-sm" href="#/screener">Browse the screener</a>
+      </div>${discGridHtml(recommended.slice(0, 3), 'Rankings appear as the scanner scores names.')}`;
+
+  const todayBody = `
+    ${section('Leaders', 'biggest gains today', discGridHtml(
+      gainers.map((s) => ({ s, a: analysis(s.symbol) })),
+      'Price data is still loading.',
+    ))}
+    ${section('Laggards', 'biggest falls today', discGridHtml(
+      losers.map((s) => ({ s, a: analysis(s.symbol) })),
+      'Price data is still loading.',
+    ))}
+    ${section('Sectors', 'session order', sectorRows.length ? `<div class="sector-list">${sectorRows.map((row) => `
+      <div class="sector-line">
+        <span class="sector-name">${esc(row.name)}</span>
+        <span class="sector-val ${pctClass(row.changePct)}">${fmtPct(row.changePct)}</span>
+      </div>`).join('')}</div>` : '<p class="disc-empty">Sector data is loading.</p>')}`;
+
+  const ideasBody = `
+    ${section('Recommended', 'highest model score', discGridHtml(recommended, 'Rankings appear as the scanner scores names.'))}
+    ${section('Opportunities', 'double-digit off the high', discGridHtml(opportunities, 'No qualifying setups right now. The screen needs a double-digit discount and a positive model view.', (row) => `${row.off.toFixed(0)}% below the 52-week high`))}`;
+
+  const newsBody = newsItems().length
+    ? `<div class="news-grid">${newsItems().slice(0, 6).map((i) => newsCardHtml(i)).join('')}</div>`
+    : `<p class="disc-empty">Headlines are loading.</p><div class="skel skel-line" style="width:70%"></div><div class="skel skel-line" style="width:45%"></div>`;
+
+  const scannerBody = `
+    ${scanPanelHtml()}
+    <section class="panel" aria-labelledby="indexed-title" style="margin-top:var(--space-5)">
+      <div class="panel-head">
+        <h2 id="indexed-title">Just indexed</h2>
+        <a class="panel-head-link" href="#/cached">All cached stocks →</a>
+      </div>
+      <div id="disc-cache">${discoverCacheHtml()}</div>
+    </section>`;
+
+  const bodies = { foryou: forYouBody, today: todayBody, ideas: ideasBody, news: newsBody, scanner: scannerBody };
 
   return `
   <div class="view">
@@ -2184,7 +2385,7 @@ function viewDiscover() {
       <div>
         <p class="eyebrow">Scanner · discovery · ideas</p>
         <h1>Discover</h1>
-        <p class="view-sub">What the engine is indexing right now, what it ranks highest, and what is worth a look from where you already are.</p>
+        <p class="view-sub">What the engine is indexing, what it ranks highest, and what is worth a look from where you already are.</p>
       </div>
       <div class="view-actions">
         <span class="chip" id="scan-chip" data-tone="amber">${engine.status().running ? 'Engine live' : 'Models ready'}</span>
@@ -2192,27 +2393,10 @@ function viewDiscover() {
       </div>
     </div>
 
-    ${scanPanelHtml()}
+    ${discoverTabsHtml(active)}
 
-    <section class="panel" aria-labelledby="indexed-title" style="margin-top:var(--space-5)">
-      <div class="panel-head">
-        <h2 id="indexed-title">Just indexed</h2>
-        <a class="panel-head-link" href="#/cached">All cached stocks →</a>
-      </div>
-      <div id="disc-cache">${discoverCacheHtml()}</div>
-    </section>
-
-    <div class="layout-split-even" style="margin-top:var(--space-5)">
-      ${section('rec-title', 'Recommended', 'highest model score', recommended, 'Rankings appear as the scanner scores names.')}
-      ${section('opp-title', 'Opportunities', 'double-digit off the high · model positive', opportunities, 'No qualifying setups right now. The screen needs a double-digit discount and a positive model view.')}
-    </div>
-
-    <div style="margin-top:var(--space-5)">
-      ${section('foryou-title', 'For you', sectors.size ? `sectors you follow · ${[...sectors].slice(0, 3).join(', ')}` : 'add watchlist names to tune this', forYou, sectors.size ? 'Nothing new in your sectors clears the ranking bar yet.' : 'Star a few tickers and this section fills with ideas from those sectors.', true)}
-    </div>
-
-    <div style="margin-top:var(--space-5)">
-      ${newsSectionHtml(4)}
+    <div class="disc-body">
+      ${bodies[active] || forYouBody}
     </div>
 
     <div class="disclaimer" style="margin-top:var(--space-5)">
@@ -2363,11 +2547,13 @@ function chatTraceHtml(msg) {
   </details>`;
 }
 
+const knownTicker = (symbol) => Boolean(stock(symbol));
+
 function chatMessageHtml(msg, index) {
   if (msg.role === 'user') {
     return `<div class="chat-msg is-user" data-msg="${index}">
       <div class="chat-bubble">
-        <div class="chat-text">${renderMarkdown(msg.content)}</div>
+        <div class="chat-text">${renderMarkdown(msg.content, knownTicker)}</div>
         <div class="chat-tools">
           <button class="chat-tool" type="button" data-chat-edit="${index}">Edit</button>
         </div>
@@ -2378,7 +2564,7 @@ function chatMessageHtml(msg, index) {
     <div class="chat-avatar" aria-hidden="true">F</div>
     <div class="chat-bubble">
       ${chatTraceHtml(msg)}
-      <div class="chat-text">${renderMarkdown(msg.content)}</div>
+      <div class="chat-text">${renderMarkdown(msg.content, knownTicker)}</div>
       <div class="chat-tools">
         <button class="chat-tool" type="button" data-chat-copy="${index}">Copy</button>
         <button class="chat-tool" type="button" data-chat-regen="${index}">Regenerate</button>
@@ -2473,7 +2659,7 @@ function chatSystemPrompt(cachedRows = []) {
   return [
     'You are Finanx Assistant, embedded in a browser-based US equity research app.',
     'Use the supplied snapshot and model output. Do not invent prices, dates or news.',
-    'Reply in markdown, under 200 words unless the user asks for depth. Write tickers as **$NVDA** so the app can link them.',
+    'Reply in markdown, under 200 words unless the user asks for depth. Always write a ticker with a dollar sign, like **$NVDA**, on first mention, and use it for every company you name so the app can link each one to its page.',
     'Be direct about uncertainty. Never claim a setting changed unless the app reports it.',
     '',
     'Market context:',
@@ -2512,7 +2698,11 @@ function offlineReply(text) {
 }
 
 function applyLocalIntent(text) {
-  const lower = text.toLowerCase();
+  const clean = (text || '').trim();
+  /* Only short, direct commands are treated as app actions; long questions
+     are always answered by the model. */
+  if (!clean || clean.length > 90 || clean.split(/\s+/).length > 14) return null;
+  const lower = clean.toLowerCase();
   const themeMatch = lower.match(/\b(light|dark)\b/);
   if (themeMatch && /(mode|theme|appearance)/.test(lower)) {
     const next = themeMatch[1];
@@ -2611,11 +2801,52 @@ async function requestReply(session) {
       session.messages.push({ role: 'assistant', content: reply, trace });
     } else {
       const history = session.messages.slice(-14).map((m) => ({ role: m.role, content: m.content }));
-      const reply = await timed(`Asked Z.AI ${state.assistant.model}`, `${history.length} messages, ${ASSISTANT_KEYS.length} key${ASSISTANT_KEYS.length === 1 ? '' : 's'} available`, () => askZai({
+      const replyMsg = { role: 'assistant', content: '', trace };
+      let index = -1;
+      let buffer = '';
+      let frame = 0;
+      const paint = () => {
+        frame = 0;
+        if (index < 0) return;
+        const el = document.querySelector(`.chat-msg[data-msg="${index}"] .chat-text`);
+        if (el) el.innerHTML = renderMarkdown(buffer, knownTicker);
+        scrollChat();
+      };
+      const mount = () => {
+        if (index >= 0) return;
+        session.messages.push(replyMsg);
+        index = session.messages.length - 1;
+        renderChatPanels();
+      };
+      const onDelta = (chunk) => {
+        buffer += chunk;
+        mount();
+        if (!frame) frame = requestAnimationFrame(paint);
+      };
+      const onReset = () => {
+        buffer = '';
+        if (frame) { cancelAnimationFrame(frame); frame = 0; }
+        paint();
+      };
+      const started = performance.now();
+      const reply = await askZai({
         messages: [{ role: 'system', content: context }, ...history],
         thinking: 'off',
-      }));
-      session.messages.push({ role: 'assistant', content: reply, trace });
+        onDelta,
+        onReset,
+      });
+      const ms = performance.now() - started;
+      trace.push({
+        label: `Asked Z.AI ${state.assistant.model}`,
+        detail: `${history.length} messages streamed, ${ASSISTANT_KEYS.length} key${ASSISTANT_KEYS.length === 1 ? '' : 's'} available`,
+        ms,
+      });
+      if (index < 0) {
+        session.messages.push(replyMsg);
+        index = session.messages.length - 1;
+      }
+      replyMsg.content = reply;
+      replyMsg.trace = trace;
     }
   } catch (error) {
     const reason = /fetch|network|cors/i.test(error.message || '')
@@ -2839,6 +3070,14 @@ function bindScanControls() {
 
 function mountDiscover() {
   bindScanControls();
+  $$('[data-discover-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.getAttribute('data-discover-tab');
+      if (!next || next === state.discoverTab) return;
+      state.discoverTab = next;
+      render();
+    });
+  });
   const paint = () => {
     const target = $('#disc-cache');
     if (target) target.innerHTML = discoverCacheHtml();

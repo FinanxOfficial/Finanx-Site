@@ -43,6 +43,7 @@ const boosted = new Set();
 const results = new Map();
 const lastRun = new Map();
 const failures = new Map();
+const attempted = new Set();
 const listeners = new Set();
 const adaptive = new Map();
 const extra = new Set();
@@ -245,10 +246,21 @@ async function runOne(symbol) {
       results.set(symbol, priced);
       lastRun.set(symbol, Date.now());
       failures.delete(symbol);
+      attempted.add(symbol);
       forecasts++;
       saveAdaptive(symbol, result);
       emit('result', { symbol, result: priced });
       rankDirty = true;
+    } else {
+      // No usable history: count the attempt and back off instead of
+      // re-queueing the same name forever.
+      const prev = failures.get(symbol) || { count: 0 };
+      const count = prev.count + 1;
+      const backoff = count >= PARK_AFTER ? 60 * 60 * 1000 : RETRY_BASE * 2 ** (count - 1);
+      failures.set(symbol, { count, nextAt: Date.now() + backoff });
+      lastRun.set(symbol, Date.now());
+      attempted.add(symbol);
+      lastError = 'no data';
     }
   } catch (error) {
     if (startedEpoch !== epoch) return;
@@ -260,6 +272,7 @@ async function runOne(symbol) {
     const wait = count >= PARK_AFTER ? 60 * 60 * 1000 : RETRY_BASE * 2 ** (count - 1);
     failures.set(symbol, { count, nextAt: Date.now() + wait });
     lastRun.set(symbol, Date.now());
+    attempted.add(symbol);
   } finally {
     inFlight--;
   }
@@ -369,6 +382,7 @@ export const engine = {
     epoch += 1;
     queue.length = 0;
     failures.clear();
+    attempted.clear();
     forced.clear();
     boosted.clear();
     lastCandidatePoll = 0;
@@ -406,6 +420,7 @@ export const engine = {
     forecasts = 0;
     timeouts = 0;
     failures.clear();
+    attempted.clear();
     batchIndex = 1;
     rebuildQueue();
     emit('status');
@@ -431,6 +446,7 @@ export const engine = {
       paused,
       universe: names.length,
       scanned: results.size,
+      processed: attempted.size,
       queued: queue.length,
       inFlight,
       forecasts,

@@ -64,7 +64,7 @@ function safeHref(href) {
 }
 
 /** Minimal, safe markdown: headings, lists, bold, code and links. */
-export function renderMarkdown(input) {
+export function renderMarkdown(input, isTicker = null) {
   let text = escapeHtml(input);
   const blocks = [];
   text = text.replace(/```([\s\S]*?)```/g, (_, code) => {
@@ -76,7 +76,18 @@ export function renderMarkdown(input) {
   const out = [];
   let list = null;
 
-  const inline = (value) => value
+  /* Link bare tickers the app knows about, without touching code or tags. */
+  const linkBare = (html) => {
+    if (typeof isTicker !== 'function') return html;
+    return html.split(/(<[^>]+>)/g).map((part) => {
+      if (part.startsWith('<')) return part;
+      return part.replace(/(^|[^$\w])([A-Z]{1,5})\b/g, (match, lead, symbol) => (
+        isTicker(symbol) ? `${lead}<a href="#/stock/${symbol}" class="ticker-link">${symbol}</a>` : match
+      ));
+    }).join('');
+  };
+
+  const inline = (value) => linkBare(value
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, href) => {
@@ -85,7 +96,7 @@ export function renderMarkdown(input) {
       const external = safe.startsWith('http');
       return `<a href="${safe}"${external ? ' target="_blank" rel="noopener noreferrer"' : ''}>${label}</a>`;
     })
-    .replace(/\$([A-Z]{1,5})\b/g, '<a href="#/stock/$1" class="ticker-link">$$$1</a>');
+    .replace(/\$([A-Z]{1,5})\b/g, '<a href="#/stock/$1" class="ticker-link">$$$1</a>'));
 
   const flush = () => {
     if (list) { out.push(`<${list.tag}>${list.items.join('')}</${list.tag}>`); list = null; }
@@ -161,6 +172,70 @@ export async function callZai({ key, model, messages, timeout = 45000, thinking 
     const second = await send(false);
     if (second) return second;
     throw new Error('empty reply');
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error('request timed out');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Streaming transport: yields text as Z.AI writes it. */
+export async function streamZai({ key, model, messages, timeout = 45000, onDelta }) {
+  if (!key) throw new Error('missing key');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const res = await fetch(ZAI_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key.trim()}` },
+      body: JSON.stringify({
+        model: (model || DEFAULT_MODEL).trim(),
+        messages,
+        temperature: 0.6,
+        max_tokens: 1200,
+        stream: true,
+        thinking: { type: 'disabled' },
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      let detail = `${res.status}`;
+      try {
+        const body = await res.json();
+        detail = body?.error?.message || body?.message || detail;
+      } catch { /* plain text body */ }
+      throw new Error(detail);
+    }
+    if (!res.body) throw new Error('no stream');
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let carry = '';
+    let full = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      carry += decoder.decode(value, { stream: true });
+      const events = carry.split('\n\n');
+      carry = events.pop() || '';
+      for (const event of events) {
+        for (const line of event.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          try {
+            const chunk = JSON.parse(payload);
+            const delta = chunk?.choices?.[0]?.delta;
+            const piece = delta?.content;
+            if (typeof piece === 'string' && piece) {
+              full += piece;
+              onDelta && onDelta(piece);
+            }
+          } catch { /* ignore a malformed frame */ }
+        }
+      }
+    }
+    return full.trim();
   } catch (error) {
     if (controller.signal.aborted) throw new Error('request timed out');
     throw error;

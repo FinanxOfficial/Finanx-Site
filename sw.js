@@ -1,6 +1,6 @@
 /* Finanx service worker — offline shell, fresh data when online. */
 
-const VERSION = 'finanx-v10';
+const VERSION = 'finanx-v11';
 const SHELL = [
   './',
   './index.html',
