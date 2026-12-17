@@ -26,7 +26,7 @@ import yfinance as yf
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from universe_seed import normalise_sector, resolve_universe, save_registry  # noqa: E402
+from universe_seed import discover_from_listings, normalise_sector, resolve_universe, save_registry  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -358,6 +358,69 @@ def run_profile_backfill():
     print(f"profiles: added {added}, total {len(profiles)}")
 
 
+POOL = DATA / "pool"
+POOL_BATCH = 200
+POOL_PER_RUN = int(os.environ.get("FINANX_POOL_BATCHES", "3"))
+
+
+def stage_pool(known):
+    """Stage reserve batches of new names for the browser to reveal.
+
+    Each batch is 200 liquid US common stocks the universe does not hold yet,
+    with a quote row and a price history file. The browser reveals the next
+    batch the moment it finishes forecasting the current one, so growth is
+    paced by the viewer rather than by the schedule. Batches are append-only.
+    """
+    POOL.mkdir(parents=True, exist_ok=True)
+    manifest_path = POOL / "manifest.json"
+    manifest = {"batches": [], "symbols": []}
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    staged = set(manifest.get("symbols", []))
+    wanted = POOL_PER_RUN * POOL_BATCH
+    # Over-ask: a share of listed names fail the liquidity screen.
+    candidates = discover_from_listings(set(known) | staged, limit=wanted * 3)
+    if not candidates:
+        print("pool: no new listings")
+        return
+    frames = build_frames(list(candidates))
+    rows = []
+    for sym, meta in candidates.items():
+        df = frames.get(sym)
+        if df is None or len(df) < 120:
+            continue
+        q = summarize(df, {"symbol": sym, "name": meta.get("name"), "sector": None, "kind": "stock"})
+        if not (q.get("price") or 0) >= 2 or not (q.get("avgVolume") or 0) >= 150_000:
+            continue
+        hist = {
+            "symbol": sym,
+            "dates": [d.strftime("%Y-%m-%d") for d in df.index],
+            "open": [clean(v, 2) for v in df["Open"].tolist()],
+            "high": [clean(v, 2) for v in df["High"].tolist()],
+            "low": [clean(v, 2) for v in df["Low"].tolist()],
+            "close": [clean(v, 2) for v in df["Close"].tolist()],
+            "volume": [int(v) if math.isfinite(float(v)) else 0 for v in df["Volume"].fillna(0).tolist()],
+        }
+        write_json(HIST / f"{sym}.json", hist)
+        rows.append(q)
+        if len(rows) >= wanted:
+            break
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for start in range(0, len(rows), POOL_BATCH):
+        chunk = rows[start:start + POOL_BATCH]
+        number = len(manifest["batches"]) + 1
+        name = f"batch-{number:04d}.json"
+        write_json(POOL / name, {"generatedAt": stamp, "stocks": chunk})
+        manifest["batches"].append({"file": name, "count": len(chunk)})
+        manifest["symbols"].extend(r["symbol"] for r in chunk)
+    manifest["generatedAt"] = stamp
+    write_json(manifest_path, manifest)
+    print(f"pool: staged {len(rows)} names, {len(manifest['batches'])} batches total")
+
+
 def main():
     # --lite refreshes quotes, scores and breadth only: small, fast commits for
     # the intraday schedule. Full runs rewrite price history and profiles.
@@ -384,7 +447,6 @@ def main():
             "sector": meta.get("sector"),
             "kind": "stock",
             "discoveredAt": meta.get("discoveredAt"),
-            "source": meta.get("source"),
         }
         for sym, meta in universe.items()
     }
@@ -406,13 +468,6 @@ def main():
         if df is None:
             continue
         quotes[sym] = summarize(df, meta)
-        # Names from the exchange listings are admitted only when they trade
-        # like a real, liquid stock; the rest stay in the registry unscanned.
-        if meta.get("source") == "listing":
-            q = quotes[sym]
-            if not (q.get("price") or 0) >= 2 or not (q.get("avgVolume") or 0) >= 150_000:
-                del quotes[sym]
-                continue
         if lite:
             continue
         hist = {
@@ -547,6 +602,10 @@ def main():
     if not lite:
         write_json(DATA / "fundamentals.json", {"generatedAt": generated, "profiles": profiles})
         save_registry(universe)
+        try:
+            stage_pool(universe)
+        except Exception as exc:  # pragma: no cover - network
+            print(f"pool staging skipped: {exc}", file=sys.stderr)
     write_json(DATA / "status.json", status_payload)
 
     print(f"wrote {len(stocks)} stocks, {len(indices)} indices, {len(profiles)} profiles")

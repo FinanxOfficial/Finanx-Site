@@ -520,7 +520,7 @@ a, button, input, [role='button'] {
 }
 .index-card .row { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); }
 .index-card .delta { font-size: var(--text-xs); }
-.index-card .spark { margin-top: var(--space-2); height: 30px; width: 100%; opacity: 0.9; }
+.index-card .spark { margin-top: var(--space-3); height: 36px; width: 100%; opacity: 0.9; }
 .spark svg, .spark-cell svg { width: 100%; height: 100%; display: block; }
 
 .layout-split {
@@ -973,9 +973,6 @@ a, button, input, [role='button'] {
 @media (max-width: 460px) {
   .index-strip { grid-template-columns: minmax(0, 1fr); }
   .index-card:last-child { grid-column: auto; }
-  .index-card { display: grid; grid-template-columns: minmax(0, 1fr) 76px; align-items: center; }
-  .index-card .spark { grid-column: 2; grid-row: 1 / span 2; margin-top: 0; height: 40px; }
-  .index-card .row { display: flex; justify-content: flex-start; gap: 6px; }
   .panel-head .view-actions { gap: 6px; }
   .segmented button { padding: 0 7px; font-size: 0.6875rem; }
   #ma-toggle { padding: 0 9px; font-size: 0.6875rem; }

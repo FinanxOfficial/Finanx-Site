@@ -74,6 +74,7 @@ Full details are in the wiki pages under [docs/wiki](docs/wiki/Home.md).
 | Data | Source | Refresh |
 | --- | --- | --- |
 | Prices, quotes, fundamentals | yfinance (Yahoo Finance) | Quotes every 10 min during the US session, history daily after close |
+| Reserve batches | Nasdaq Trader symbol lists, staged 600 names per daily run and revealed 200 at a time as the browser finishes forecasting | Daily |
 | Index membership | S&P 500 and Nasdaq-100 tables, Yahoo screeners | Each full run |
 | News | MarketWatch, Fortune and New York Times RSS | With each quote refresh |
 | Assistant answers | Z.AI free model or your own provider | On request |

@@ -24,4 +24,5 @@
 - The queue holds names that are unforecasted or expired, 200 at a time, unforecasted first and then the stalest.
 - Fresh forecasts are never re-queued. A forecast joins the list again only when its 12 hours run out or its price drifts too far.
 - New market snapshots do not reset forecasts. Names added to the universe by the pipeline are picked up automatically.
-- When everything is forecast and nothing has expired, the engine idles and keeps checking for new names and expiries.
+- When everything is forecast and nothing has expired, the engine immediately reveals the next 200-name batch from the staged reserve (`data/pool`) and forecasts it. It repeats until the reserve is empty, then idles and checks for new batches and expiries.
+- Revealed batches are remembered on the device and restored on the next visit.

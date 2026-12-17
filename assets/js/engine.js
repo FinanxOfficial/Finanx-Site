@@ -27,7 +27,7 @@ const TTL_MS = 12 * 60 * 60 * 1000; // a forecast expires after 12 hours
 const RETRY_BASE = 20000;         // first retry after a failed forecast
 const PARK_AFTER = 3;             // failures before a name is parked for an hour
 const DRIFT_SWEEP = 90_000;       // how often to re-check prices against forecasts
-const DISCOVERY_POLL = 30_000;    // how often to ask for a fresh batch of names
+const DISCOVERY_POLL = 1_500;     // how often to ask for a fresh batch of names
 const REFILL_AT = 8;              // top the queue back up when it runs this low
 
 let symbolsFn = () => [];

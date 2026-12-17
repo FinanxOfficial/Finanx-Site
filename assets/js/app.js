@@ -125,6 +125,7 @@ async function boot() {
     const [index, fundamentals] = await Promise.all([loadIndex(), loadFundamentals()]);
     state.index = index;
     state.fundamentals = fundamentals;
+    await restorePool().catch(() => {});
     loadNews().then((news) => { state.news = news; if (state.route.name !== 'stock') softRender(); }).catch(() => {});
     state.scan.total = index.stocks.length;
     state.fcSymbol = index.stocks[0]?.symbol || 'AAPL';
@@ -156,25 +157,71 @@ async function boot() {
   }
 }
 
-/* Symbols the pipeline has published beyond the current index. The engine asks
-   for them two hundred at a time once it has worked through what it knows. */
-let candidatePool = null;
-async function nextCandidates(limit) {
-  if (candidatePool === null) {
-    try {
-      const res = await fetch('data/candidates.json', { cache: 'no-store' });
-      if (!res.ok) {
-        candidatePool = [];
-        return [];
-      }
-      const doc = await res.json();
-      const known = new Set((state.index?.stocks || []).map((s) => s.symbol));
-      candidatePool = (Array.isArray(doc.symbols) ? doc.symbols : []).filter((sym) => !known.has(sym));
-    } catch {
-      candidatePool = [];
-    }
+/* Reserve batches the pipeline has staged under data/pool. The engine asks for
+   the next one the moment it has forecast everything it holds, so the scan
+   widens at the pace the browser works rather than the pace of the schedule.
+   Revealed batches are remembered, and their rows are merged into the index. */
+const POOL_KEY = 'finanx.pool.revealed';
+const pool = { manifest: null, checkedAt: 0, rows: [], loaded: 0 };
+
+function mergePool(index) {
+  if (!index || !pool.rows.length) return index;
+  const have = new Set(index.stocks.map((s) => s.symbol));
+  const extra = pool.rows.filter((row) => !have.has(row.symbol));
+  if (extra.length) index.stocks = index.stocks.concat(extra);
+  return index;
+}
+
+async function loadPoolManifest() {
+  if (pool.manifest && Date.now() - pool.checkedAt < 5 * 60 * 1000) return pool.manifest;
+  pool.checkedAt = Date.now();
+  try {
+    const res = await fetch('data/pool/manifest.json', { cache: 'no-cache' });
+    pool.manifest = res.ok ? await res.json() : { batches: [] };
+  } catch {
+    pool.manifest = pool.manifest || { batches: [] };
   }
-  return candidatePool.splice(0, limit);
+  return pool.manifest;
+}
+
+async function fetchPoolBatch(n) {
+  const manifest = await loadPoolManifest();
+  const entry = manifest.batches?.[n];
+  if (!entry) return null;
+  try {
+    const res = await fetch(`data/pool/${entry.file}`, { cache: 'default' });
+    if (!res.ok) return null;
+    const doc = await res.json();
+    return Array.isArray(doc.stocks) ? doc.stocks : null;
+  } catch {
+    return null;
+  }
+}
+
+/* On boot, bring back every batch this device has already revealed. */
+async function restorePool() {
+  const revealed = Number(store.get(POOL_KEY, 0)) || 0;
+  while (pool.loaded < revealed) {
+    const rows = await fetchPoolBatch(pool.loaded);
+    if (!rows) break;
+    pool.rows.push(...rows);
+    pool.loaded += 1;
+  }
+  mergePool(state.index);
+}
+
+async function nextCandidates() {
+  const rows = await fetchPoolBatch(pool.loaded);
+  if (!rows) return [];
+  pool.rows.push(...rows);
+  pool.loaded += 1;
+  store.set(POOL_KEY, pool.loaded);
+  const known = new Set(state.index.stocks.map((s) => s.symbol));
+  const fresh = rows.filter((row) => !known.has(row.symbol));
+  state.index.stocks = state.index.stocks.concat(fresh);
+  state.scan.total = state.index.stocks.length;
+  softRender();
+  return rows.map((row) => row.symbol);
 }
 
 function startEngine() {
@@ -362,7 +409,7 @@ function startPolling() {
       state.pipeline = status;
       updateLiveMeta();
       if (state.index && status.generatedAt && status.generatedAt !== state.index.generatedAt) {
-        const fresh = await loadIndex({ bust: true });
+        const fresh = mergePool(await loadIndex({ bust: true }));
         state.index = fresh;
         // Forecasts keep their own twelve-hour lifetime. The engine picks up new
         // names and expired forecasts on its own, so a fresh snapshot no longer
@@ -3442,7 +3489,7 @@ function bindChrome() {
     const btn = e.currentTarget;
     btn.classList.add('is-spinning');
     try {
-      const fresh = await loadIndex({ bust: true });
+      const fresh = mergePool(await loadIndex({ bust: true }));
       if (fresh.generatedAt !== state.index.generatedAt) {
         state.index = fresh;
         resetCaches();

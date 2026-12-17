@@ -387,12 +387,6 @@ def resolve_universe(discover=True, log=print):
                 universe[sym] = meta
                 added += 1
         log(f"  screener discovery: {len(fresh)} seen, {added} new")
-        batch = discover_from_listings(set(universe))
-        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        for sym, meta in batch.items():
-            meta["discoveredAt"] = stamp
-            universe[sym] = meta
-        log(f"  listing batch: {len(batch)} new names")
 
     # Only keep symbols that look like tradeable common stock tickers.
     universe = {sym: meta for sym, meta in universe.items() if valid_symbol(sym)}
