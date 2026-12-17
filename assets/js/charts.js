@@ -56,8 +56,8 @@ export function refreshPalette() {
   return PALETTE;
 }
 
-const FONT = '11px "JetBrains Mono", ui-monospace, monospace';
-const FONT_SM = '10px "JetBrains Mono", ui-monospace, monospace';
+const FONT = '11px "Space Grotesk", sans-serif';
+const FONT_SM = '10px "Space Grotesk", sans-serif';
 
 function cssVar(name, fallback) {
   const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();

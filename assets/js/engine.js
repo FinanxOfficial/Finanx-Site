@@ -8,7 +8,7 @@
  * Rules that keep it honest on a real device:
  *  - Every forecast runs under a hard timeout, so one slow ticker cannot wedge
  *    the queue.
- *  - A forecast is cached for twelve hours and reused until then, which makes
+ *  - A forecast is cached for three hours and reused until then, which makes
  *    reopening the site instant and makes an installed PWA work offline.
  *  - If the live price has moved far enough from the price the cached forecast
  *    was built on, that forecast is thrown away and the name is re-queued.
@@ -23,7 +23,7 @@ const RANK_INTERVAL = 6000;       // ms between ranking passes
 const IDLE_WAIT = 1400;           // ms to wait when the queue is empty
 const BATCH_SIZE = 200;           // names pulled per discovery batch
 const FORECAST_TIMEOUT = 7000;    // hard ceiling for a single forecast
-const TTL_MS = 12 * 60 * 60 * 1000; // a forecast expires after 12 hours
+const TTL_MS = 3 * 60 * 60 * 1000; // a forecast expires after 3 hours
 const RETRY_BASE = 20000;         // first retry after a failed forecast
 const PARK_AFTER = 3;             // failures before a name is parked for an hour
 const DRIFT_SWEEP = 90_000;       // how often to re-check prices against forecasts
@@ -143,7 +143,7 @@ function rebuildQueue() {
     if (seen === undefined || Date.now() - seen > TTL_MS) due.push(sym);
   }
   // Only names that are unforecasted or expired belong in the queue. Fresh
-  // forecasts are left alone until their twelve hours run out.
+  // forecasts are left alone until their three hours run out.
   const source = due;
   source.sort((a, b) => priorityOf(a) - priorityOf(b));
   queue.length = 0;
@@ -178,7 +178,7 @@ async function pullCandidates() {
   } catch { /* network hiccup: try again at the next poll */ }
 }
 
-/** Names that are unforecasted or past their twelve-hour expiry, stalest first. */
+/** Names that are unforecasted or past their three-hour expiry, stalest first. */
 function dueNames() {
   const now = Date.now();
   return universe().filter((sym) => {
@@ -426,6 +426,24 @@ export const engine = {
     batchIndex = 1;
     rebuildQueue();
     emit('status');
+  },
+
+  /**
+   * Bring forecasts saved by an earlier visit back into the live board, with
+   * their original timestamps, so closing the tab never costs finished work.
+   */
+  restore(rows) {
+    let n = 0;
+    for (const row of rows || []) {
+      if (!row || !row.result || !Number.isFinite(row.savedAt)) continue;
+      if (Date.now() - row.savedAt > TTL_MS) continue;
+      if (results.has(row.symbol)) continue;
+      results.set(row.symbol, row.result);
+      lastRun.set(row.symbol, row.savedAt);
+      n++;
+    }
+    if (n) { rankDirty = true; maybeRank(true); emit('status'); }
+    return n;
   },
 
   result(symbol) {

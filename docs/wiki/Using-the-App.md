@@ -1,6 +1,6 @@
 # Using the App
 
-Navigation is a left rail on desktop and a bottom bar on mobile: Markets, Discover, Watchlist, Assistant, Settings. Long pages have a sticky jump menu that scrolls to each section and highlights where you are.
+Navigation is a left rail on desktop and a bottom bar on mobile: Markets, Discover, Watchlist, Assistant, Settings. Pages are flat sections separated by faint dividers. Stock cards show the 30-day prediction graph, score, accuracy and signal, with a button to record a stock as bought or sold. Suggested actions are computed from your recorded buys, the forecast and recent headlines.
 
 ## Markets
 Sections: Daily brief, News, Today's market, Recommendations, Movers.

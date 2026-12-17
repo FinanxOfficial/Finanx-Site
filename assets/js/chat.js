@@ -130,27 +130,41 @@ export function renderMarkdown(input, isTicker = null) {
   const out = [];
   let list = null;
 
-  /* Link bare tickers the app knows about, without touching code or tags. */
-  const linkBare = (html) => {
-    if (typeof isTicker !== 'function') return html;
-    return html.split(/(<[^>]+>)/g).map((part) => {
-      if (part.startsWith('<')) return part;
-      return part.replace(/(^|[^$\w])([A-Z]{1,5})\b/g, (match, lead, symbol) => (
-        isTicker(symbol) ? `${lead}<a href="#/stock/${symbol}" class="ticker-link">${symbol}</a>` : match
-      ));
-    }).join('');
+  /* Links are lifted out into placeholders first so a ticker or URL can never
+     be wrapped twice, and each one is rendered as a single unbroken unit. */
+  const inline = (value) => {
+    const holes = [];
+    const hold = (html) => { holes.push(html); return `\u0001${holes.length - 1}\u0001`; };
+    const short = (url) => {
+      const bare = url.replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/&amp;/g, '&');
+      return bare.length > 34 ? `${bare.slice(0, 33)}…` : bare;
+    };
+    let out = value
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/`([^`]+)`/g, (m, code) => hold(`<code>${code}</code>`))
+      .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, href) => {
+        const safe = safeHref(href);
+        if (!safe) return match;
+        const external = safe.startsWith('http');
+        const text = /^\s*\$?[A-Z]{1,5}\s*$/.test(label) ? label.trim() : label;
+        return hold(`<a href="${safe}" class="md-link"${external ? ' target="_blank" rel="noopener noreferrer"' : ''}>${text}</a>`);
+      })
+      .replace(/(^|[\s(])(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/gi, (m, lead, url) => (
+        `${lead}${hold(`<a href="${url}" class="md-link url-link" target="_blank" rel="noopener noreferrer">${short(url)}</a>`)}`
+      ))
+      .replace(/\$([A-Z]{1,5})\b\$?/g, (m, sym) => hold(`<a href="#/stock/${sym}" class="ticker-link">$${sym}</a>`));
+    if (typeof isTicker === 'function') {
+      out = out.split(/(<[^>]+>)/g).map((part) => {
+        if (part.startsWith('<')) return part;
+        return part.replace(/(^|[^$\w\u0001])([A-Z]{2,5})\b(?!\u0001)/g, (match, lead, symbol) => (
+          isTicker(symbol) ? `${lead}${hold(`<a href="#/stock/${symbol}" class="ticker-link">${symbol}</a>`)}` : match
+        ));
+      }).join('');
+    }
+    // Placeholders can nest (a code span inside a link), so resolve until stable.
+    for (let i = 0; i < 3; i++) out = out.replace(/\u0001(\d+)\u0001/g, (m, n) => holes[Number(n)] ?? '');
+    return out;
   };
-
-  const inline = (value) => linkBare(value
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, href) => {
-      const safe = safeHref(href);
-      if (!safe) return match;
-      const external = safe.startsWith('http');
-      return `<a href="${safe}"${external ? ' target="_blank" rel="noopener noreferrer"' : ''}>${label}</a>`;
-    })
-    .replace(/\$([A-Z]{1,5})\b/g, '<a href="#/stock/$1" class="ticker-link">$$$1</a>'));
 
   const flush = () => {
     if (list) { out.push(`<${list.tag}>${list.items.join('')}</${list.tag}>`); list = null; }
@@ -274,12 +288,12 @@ export async function callZai({ key, model, messages, timeout = 45000, thinking 
 }
 
 /** Streaming transport: yields text as the model writes it. */
-export async function streamZai({ key, model, messages, timeout = 45000, onDelta, provider = 'zai', endpoint = '', maxTokens = 1200 }) {
+export async function streamZai({ key, model, messages, timeout = 45000, onDelta, onThought = null, thinking = 'off', provider = 'zai', endpoint = '', maxTokens = 1200 }) {
   if (!key) throw new Error('missing key');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
-    const { url, init } = buildRequest({ provider, endpoint, key, model, messages, stream: true, thinking: 'off', maxTokens });
+    const { url, init } = buildRequest({ provider, endpoint, key, model, messages, stream: true, thinking, maxTokens: thinking === 'off' || provider !== 'zai' ? maxTokens : maxTokens + 1400 });
     const res = await fetch(url, { ...init, signal: controller.signal });
     if (!res.ok) throw await failure(res);
     if (!res.body) throw new Error('no stream');
@@ -302,6 +316,9 @@ export async function streamZai({ key, model, messages, timeout = 45000, onDelta
             const chunk = JSON.parse(payload);
             const piece = chunk?.choices?.[0]?.delta?.content
               ?? (chunk?.type === 'content_block_delta' ? chunk?.delta?.text : undefined);
+            const thought = chunk?.choices?.[0]?.delta?.reasoning_content
+              ?? (chunk?.type === 'content_block_delta' ? chunk?.delta?.thinking : undefined);
+            if (typeof thought === 'string' && thought && onThought) onThought(thought);
             if (typeof piece === 'string' && piece) {
               full += piece;
               onDelta && onDelta(piece);

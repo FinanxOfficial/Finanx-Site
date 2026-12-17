@@ -8,7 +8,7 @@
  * usable with no connection at all.
  */
 
-export const TTL_MS = 12 * 60 * 60 * 1000; // a forecast lives for 12 hours
+export const TTL_MS = 3 * 60 * 60 * 1000; // a forecast lives for 3 hours
 export const DRIFT_LIMIT = 0.025; // 2.5% move invalidates the stored forecast
 
 const DB_NAME = 'finanx';

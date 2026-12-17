@@ -5,12 +5,15 @@ import {
 } from './ui.js';
 import {
   loadIndex, loadFundamentals, loadStatus, loadHistory, analyzeSymbol, cachedAnalysis,
-  getHistory, scanUniverse, resetCaches, resetHistoryCache, hydrateAnalyses, loadNews,
+  getHistory, scanUniverse, resetCaches, resetHistoryCache, hydrateAnalyses, hydratedRows, loadNews,
 } from './api.js';
 import { createChart, sparkline, gaugeSvg, refreshPalette } from './charts.js';
 import { patch } from './patch.js';
 import { pruneForecasts, listForecasts, clearForecasts, TTL_MS } from './cache.js';
 import engine from './engine.js';
+import {
+  addTrade, positions, openPositions, isHeld, recents, pushRecent, newsSentiment, tiltedMove, suggestActions,
+} from './portfolio.js';
 import { ABOUT, PRIVACY, TERMS, UPDATED } from './legal.js';
 import {
   newSession, loadSessions, saveSessions, renderMarkdown, callZai, streamZai, DEFAULT_MODEL,
@@ -69,7 +72,7 @@ function maxTokensFor() {
   return prefs.style === 'detailed' ? 2200 : prefs.style === 'concise' ? 700 : 1200;
 }
 
-async function askZai({ messages, timeout = 45000, thinking = 'auto', onDelta = null, onReset = null }) {
+async function askZai({ messages, timeout = 45000, thinking = 'auto', onDelta = null, onThought = null, onReset = null }) {
   const keys = activeKeys();
   if (!keys.length) throw new Error('no key');
   const base = { provider: prefs.provider, endpoint: activeEndpoint(), model: activeModel(), messages, timeout, maxTokens: maxTokensFor() };
@@ -79,7 +82,7 @@ async function askZai({ messages, timeout = 45000, thinking = 'auto', onDelta = 
     const key = keys[(start + i) % keys.length];
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        if (typeof onDelta === 'function') return await streamZai({ ...base, key, onDelta });
+        if (typeof onDelta === 'function') return await streamZai({ ...base, key, onDelta, onThought, thinking });
         return await callZai({ ...base, key, thinking });
       } catch (error) {
         lastError = error;
@@ -129,20 +132,21 @@ async function boot() {
     loadNews().then((news) => { state.news = news; if (state.route.name !== 'stock') softRender(); }).catch(() => {});
     state.scan.total = index.stocks.length;
     state.fcSymbol = index.stocks[0]?.symbol || 'AAPL';
+    // Ask the browser to keep this origin's storage, then bring back every
+    // forecast the last visit finished before the engine starts working.
+    try { navigator.storage?.persist?.(); } catch { /* unsupported */ }
+    await hydrateAnalyses().catch(() => 0);
     startEngine();
+    engine.restore(hydratedRows());
     render();
     updateLiveMeta();
     // Warm the board from the on-device forecast store while the network
     // wakes up, so a returning visitor sees last session's analysis at once.
     pruneForecasts().catch(() => {});
-    hydrateAnalyses().then((count) => {
-      if (count > 0) {
-        debouncedStreamRefresh();
-        updateScanUI();
-      }
-    });
     loadStatus().then((status) => { state.pipeline = status; updateLiveMeta(); }).catch(() => {});
     startPolling();
+    startBriefClock();
+    bindTrades();
     registerServiceWorker();
   } catch (error) {
     $('#main').innerHTML = `
@@ -307,7 +311,7 @@ function allowReorder(key, ms) {
 const debouncedStreamRefresh = streamScheduler(() => {
   if (state.route.name === 'markets') refreshMarketLists();
   if (state.route.name === 'watchlist') refreshWatchlist();
-  if (state.route.name === 'discover') softRender();
+  if (state.route.name === 'discover' || state.route.name === 'list') softRender();
 }, 300);
 
 /* ------------------------------------------------------------------ */
@@ -315,27 +319,14 @@ const debouncedStreamRefresh = streamScheduler(() => {
 /* ------------------------------------------------------------------ */
 
 let lastBriefRanks = -1;
-let lastBriefAt = 0;
 
 function refreshBriefPanel(status) {
   if (state.route.name !== 'markets' || !state.index) return;
-  const body = document.querySelector('#brief-body');
-  if (!body) return;
-  const stamp = document.querySelector('#brief-stamp');
-  const aiShown = stamp && /written by|busy|unavailable|writing with/.test(stamp.textContent || '');
-  if (status.ranks === lastBriefRanks && Date.now() - lastBriefAt < 20000) return;
-  if (aiShown) return;
-  lastBriefRanks = status.ranks;
-  lastBriefAt = Date.now();
-  const hero = briefCallHtml();
-  const existing = body.querySelector('.brief-call');
-  if (hero && existing) existing.outerHTML = hero;
-  else if (hero) body.insertAdjacentHTML('afterbegin', hero);
   const text = document.querySelector('#brief-text');
-  if (text && !text.querySelector('.brief-note')) {
-    text.innerHTML = renderMarkdown(localBriefing(), knownTicker);
-    ensureBriefToggle();
-  }
+  if (!text || status.ranks === lastBriefRanks) return;
+  lastBriefRanks = status.ranks;
+  if (briefIsFresh()) return;
+  text.innerHTML = renderMarkdown(localBriefing(), knownTicker);
 }
 
 function updateScanUI() {
@@ -411,7 +402,7 @@ function startPolling() {
       if (state.index && status.generatedAt && status.generatedAt !== state.index.generatedAt) {
         const fresh = mergePool(await loadIndex({ bust: true }));
         state.index = fresh;
-        // Forecasts keep their own twelve-hour lifetime. The engine picks up new
+        // Forecasts keep their own three-hour lifetime. The engine picks up new
         // names and expired forecasts on its own, so a fresh snapshot no longer
         // throws away work that is still valid.
         resetHistoryCache();
@@ -446,6 +437,7 @@ function parseRoute() {
   const parts = hash.split('/').filter(Boolean);
   if (parts[0] === 'stock' && parts[1]) return { name: 'stock', param: decodeURIComponent(parts[1]).toUpperCase() };
   if (parts[0] === 'news' && parts[1]) return { name: 'article', param: decodeURIComponent(parts[1]) };
+  if (parts[0] === 'list' && parts[1]) return { name: 'list', param: decodeURIComponent(parts[1]) };
   if (parts[0] === 'screener') return { name: 'markets', param: null };
   const known = ['markets', 'watchlist', 'model', 'settings', 'discover', 'cached', 'news', 'about', 'privacy', 'terms', 'how', 'assistant'];
   if (known.includes(parts[0])) return { name: parts[0], param: null };
@@ -454,6 +446,7 @@ function parseRoute() {
 
 /* Which top-level tab should look selected for a given route. */
 const NAV_PARENT = {
+  list: 'markets',
   stock: 'markets',
   article: 'discover',
   news: 'discover',
@@ -481,6 +474,7 @@ function setActiveNav() {
 function viewFor(name) {
   return {
     markets: viewMarkets,
+    list: viewList,
     watchlist: viewWatchlist,
     stock: viewStock,
     settings: viewSettings,
@@ -622,299 +616,513 @@ function bindStars() {
 
 
 /* ------------------------------------------------------------------ */
-/* Section menu: a sticky horizontal jump bar shared by long pages     */
+/* Flat layout helpers                                                 */
 /* ------------------------------------------------------------------ */
 
-function sectionNavHtml(view, items) {
-  const active = state.spy[view] || items[0][0];
-  return `<nav class="sect-nav" data-spy-nav="${view}" aria-label="Jump to section">
-    <div class="sect-nav-in">${items.map(([id, label]) => `<button class="sect-link" type="button" data-jump="${id}" aria-current="${id === active ? 'true' : 'false'}">${esc(label)}</button>`).join('')}</div>
-  </nav>`;
-}
+const ARROW_RIGHT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>';
+const LIST_LIMIT = 6;
+const PAGE_LIMIT = 30;
 
-function sectionHtml(id, { eyebrow = '', title, meta = '', actions = '' }, body) {
-  return `<section class="sect" id="sect-${id}" data-sect="${id}" aria-labelledby="sect-${id}-title">
-    <div class="section-head">
-      <div>
-        ${eyebrow ? `<p class="eyebrow">${esc(eyebrow)}</p>` : ''}
-        <h2 id="sect-${id}-title">${esc(title)}</h2>
-        ${meta ? `<p class="section-meta">${esc(meta)}</p>` : ''}
-      </div>
-      ${actions}
-    </div>
+function sectionHtml(id, { title, actions = '', level = 2 }, body) {
+  return `<section class="blk" id="sect-${id}" data-sect="${id}">
+    <div class="blk-head"><h${level}>${esc(title)}</h${level}>${actions}</div>
     ${body}
   </section>`;
 }
 
-let spyCleanup = null;
-function mountSectionNav(view) {
-  if (spyCleanup) { spyCleanup(); spyCleanup = null; }
-  const nav = document.querySelector(`[data-spy-nav="${view}"]`);
-  if (!nav) return;
-  const setActive = (id) => {
-    state.spy[view] = id;
-    nav.querySelectorAll('[data-jump]').forEach((btn) => {
-      const on = btn.dataset.jump === id;
-      btn.setAttribute('aria-current', on ? 'true' : 'false');
-      if (on) {
-        const box = nav.querySelector('.sect-nav-in');
-        const target = btn.offsetLeft - (box.clientWidth - btn.offsetWidth) / 2;
-        if (box.scrollWidth > box.clientWidth) box.scrollTo({ left: target, behavior: 'smooth' });
-      }
-    });
-  };
-  let lock = 0;
-  let settle = 0;
-  nav.addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-jump]');
-    if (!btn) return;
-    const el = document.getElementById(`sect-${btn.dataset.jump}`);
-    if (!el) return;
-    lock = Date.now() + 700;
-    setActive(btn.dataset.jump);
-    clearTimeout(settle);
-    settle = setTimeout(() => { lock = 0; onScroll(); }, 900);
-    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  });
-  let frame = 0;
-  const onScroll = () => {
-    if (frame || Date.now() < lock) return;
-    frame = requestAnimationFrame(() => {
-      frame = 0;
-      const sects = [...document.querySelectorAll('[data-sect]')];
-      if (!sects.length) return;
-      let current = sects[0].dataset.sect;
-      for (const el of sects) {
-        if (el.getBoundingClientRect().top <= Math.max(200, window.innerHeight * 0.3)) current = el.dataset.sect;
-      }
-      if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 40) {
-        current = sects[sects.length - 1].dataset.sect;
-      }
-      if (current !== state.spy[view]) setActive(current);
-    });
-  };
-  window.addEventListener('scroll', onScroll, { passive: true });
-  spyCleanup = () => { window.removeEventListener('scroll', onScroll); cancelAnimationFrame(frame); clearTimeout(settle); };
-  onScroll();
+function openLink(href, label = 'Open') {
+  return `<a class="open-link" href="${href}">${esc(label)}${ARROW_RIGHT}</a>`;
 }
 
 /* ------------------------------------------------------------------ */
-/* Views — Markets                                                    */
+/* Stock card                                                          */
 /* ------------------------------------------------------------------ */
 
-const MARKET_SECTIONS = [
-  ['brief', 'Daily brief'],
-  ['news', 'News'],
-  ['market', 'Today’s market'],
-  ['picks', 'Recommendations'],
-  ['movers', 'Movers'],
-];
+const BOUGHT_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+const BUY_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
 
-function viewMarkets() {
-  const d = state.index;
-  if (!d) return '';
-  const breadth = d.breadth || {};
-  const advancingPct = breadth.universe ? (breadth.advancers / breadth.universe) * 100 : 0;
-  const session = marketSession();
-  const stocksByChange = [...d.stocks].filter((s) => Number.isFinite(s.changePct));
-  const gainers = [...stocksByChange].sort((a, b) => b.changePct - a.changePct).slice(0, 5);
-  const losers = [...stocksByChange].sort((a, b) => a.changePct - b.changePct).slice(0, 5);
+function holdButton(symbol) {
+  const held = isHeld(symbol);
+  return `<button class="hold-btn" type="button" data-trade="${esc(symbol)}" aria-pressed="${held}" aria-label="${held ? `${symbol} is marked bought. Record a sale` : `Mark ${symbol} as bought`}" title="${held ? 'Bought' : 'Mark as bought'}">${held ? BOUGHT_SVG : BUY_SVG}</button>`;
+}
 
-  return `
-  <div class="view">
-    <div class="ticker-tape" aria-label="Index ticker tape">
-      ${d.indices.map((i) => `
-        <span class="tape-item">
-          <span class="sym">${esc(i.symbol.replace('^', ''))}</span>
-          <span class="px">${fmtIndex(i.price)}</span>
-          <span class="ch ${pctClass(i.changePct)}">${fmtPct(i.changePct)}</span>
-        </span><span class="tape-sep" aria-hidden="true"></span>`).join('')}
-      <span class="tape-item"><span class="sym">UNIVERSE</span><span class="px">${d.stocks.length}</span><span class="ch flat">tickers</span></span>
-    </div>
+/** History tail joined to the 30-day forecast path with its range band. */
+function predictionChart(s, a) {
+  const hist = (Array.isArray(s.spark) ? s.spark : []).filter(Number.isFinite).slice(-30);
+  const fc = a && a.forecast && Array.isArray(a.forecast.median) ? a.forecast : null;
+  const days = fc ? Math.min(21, fc.median.length - 1) : 0;
+  if (hist.length < 2 && !days) return '<div class="pc pc-empty"></div>';
+  const W = 320;
+  const H = 88;
+  const pad = 5;
+  const nH = Math.max(hist.length, 1);
+  const span = nH - 1 + days || 1;
+  const vals = [...hist];
+  if (days) {
+    for (let i = 0; i <= days; i++) vals.push(fc.median[i], fc.lo[i], fc.hi[i]);
+  }
+  const finite = vals.filter(Number.isFinite);
+  let min = Math.min(...finite);
+  let max = Math.max(...finite);
+  if (max - min < 1e-9) { max += 1; min -= 1; }
+  const x = (i) => (i / span) * W;
+  const y = (v) => pad + (1 - (v - min) / (max - min)) * (H - pad * 2);
+  const line = (arr, start) => arr.map((v, i) => `${i ? 'L' : 'M'}${x(start + i).toFixed(1)} ${y(v).toFixed(1)}`).join('');
+  const histPath = hist.length > 1 ? line(hist, 0) : '';
+  let fcPath = '';
+  let band = '';
+  let tone = 'flat';
+  if (days) {
+    const med = fc.median.slice(0, days + 1);
+    const lo = fc.lo.slice(0, days + 1);
+    const hi = fc.hi.slice(0, days + 1);
+    const start = nH - 1;
+    // Anchor the forecast on the last drawn price so the two lines meet.
+    fcPath = line(med, start);
+    band = `${lo.map((v, i) => `${i ? 'L' : 'M'}${x(start + i).toFixed(1)} ${y(v).toFixed(1)}`).join('')}${hi.slice().reverse().map((v, i) => `L${x(start + days - i).toFixed(1)} ${y(v).toFixed(1)}`).join('')}Z`;
+    tone = med[days] >= med[0] ? 'up' : 'down';
+  }
+  const nowX = x(nH - 1).toFixed(1);
+  return `<svg class="pc" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Recent price and 30 day forecast">
+    ${band ? `<path class="pc-band ${tone}" d="${band}"/>` : ''}
+    ${days ? `<line class="pc-now" x1="${nowX}" x2="${nowX}" y1="0" y2="${H}"/>` : ''}
+    ${histPath ? `<path class="pc-hist" d="${histPath}"/>` : ''}
+    ${fcPath ? `<path class="pc-fc ${tone}" d="${fcPath}"/>` : ''}
+  </svg>`;
+}
 
-    <div class="view-head">
-      <div>
-        <p class="eyebrow">US equities · ${esc(session.label)}</p>
-        <h1>Market overview</h1>
-        <p class="view-sub">Hybrid ML scores on ${d.stocks.length} US equities. The scan finds new names on every data refresh, and the models keep forecasting on your device.</p>
-        <p class="view-sub" data-discovery style="color:var(--text-faint);font-size:var(--text-xs)"></p>
-      </div>
-      <div class="view-actions">
-        <span class="chip" id="scan-chip" data-tone="amber">${engine.status().running ? 'Engine live' : 'Models ready'}</span>
-        <span class="chip">${scanBadge()}</span>
-      </div>
-    </div>
+function accuracyOf(a) {
+  const d = a?.metrics?.direction;
+  if (Number.isFinite(d)) return Math.round(d * 100);
+  const h = a?.backtest?.hitRate;
+  return Number.isFinite(h) ? Math.round(h * 100) : null;
+}
 
-    ${sectionNavHtml('markets', MARKET_SECTIONS)}
+function signalWord(a) {
+  if (!a) return 'Scoring';
+  const sig = a.signal || '';
+  if (/buy/.test(sig)) return /strong/.test(sig) ? 'Strong buy' : 'Buy';
+  if (/sell/.test(sig)) return /strong/.test(sig) ? 'Strong sell' : 'Sell';
+  return 'Hold';
+}
 
-    ${sectionHtml('brief', { eyebrow: 'Assistant', title: 'Daily brief', meta: 'What matters in the market, written fresh from the latest snapshot.' }, briefingPanelHtml())}
+function newsTone(symbol, name) {
+  return newsSentiment(symbol, name, newsItems());
+}
 
-    ${newsSectionHtml(5)}
-
-    ${sectionHtml('market', { eyebrow: 'Live snapshot', title: 'Today’s market', meta: `Indices, the S&P 500 trend, breadth and sector performance for the ${session.label.toLowerCase()} session.` }, `
-    <div class="index-strip stagger card-grid">
-      ${d.indices.map((i) => `
-        <article class="watch-card idx-card">
-          <div class="top">
-            <div style="min-width:0">
-              <div class="sym">${esc(i.name)}</div>
-              <div class="nm">${esc(i.symbol.replace('^', ''))}</div>
-            </div>
-          </div>
-          <div class="px">${fmtIndex(i.price)} ${deltaEl(i.changePct)}</div>
-          <div class="spark">${sparkline(i.spark, { width: 220, height: 34, color: i.changePct >= 0 ? 'var(--up)' : 'var(--down)' })}</div>
-        </article>`).join('')}
-    </div>
-
-    <div class="layout-split">
-      <section class="panel panel-fill" aria-labelledby="pulse-title">
-        <div class="panel-head">
-          <h3 id="pulse-title">Market pulse · SPY</h3>
-          <div class="segmented" role="group" aria-label="Chart range">
-            ${['1M', '3M', '6M', '1Y'].map((r) => `<button data-market-range="${r}" aria-pressed="${state.range === r}">${r}</button>`).join('')}
-          </div>
+function stockCardHtml(s, { reason = '' } = {}) {
+  const a = analysis(s.symbol);
+  const move = a ? tiltedMove(a, newsTone(s.symbol, s.name)) : null;
+  const target = move !== null && Number.isFinite(s.price) ? s.price * (1 + move) : null;
+  const acc = accuracyOf(a);
+  const stats = a
+    ? [
+      target !== null ? `<span>30 day <b class="num ${pctClass(move)}">$${fmtPrice(target)} (${fmtPct(move * 100, 1)})</b></span>` : '',
+      `<span>Score <b class="num">${Math.round(a.score)}</b></span>`,
+      acc !== null ? `<span>Accuracy <b class="num">${acc}%</b></span>` : '',
+      `<span><b class="sig" data-signal="${esc(a.signal)}">${signalWord(a)}</b></span>`,
+    ].filter(Boolean).join('')
+    : '<span>Scoring the forecast…</span>';
+  return `<article class="stock-card" data-card="${esc(s.symbol)}">
+    <a class="sc-main" href="#/stock/${esc(s.symbol)}">
+      <div class="sc-top">
+        <div class="sc-id">
+          <span class="sc-sym">${esc(s.symbol)}</span>
+          <span class="sc-name">${esc(s.name)}</span>
         </div>
-        <div class="chart-wrap" id="market-chart"></div>
-        <div class="chart-legend">
-          <span style="color:var(--text-muted)"><i class="legend-dash" style="background:#e9ebee"></i> S&amp;P 500 ETF</span>
-          <span style="color:var(--blue)"><i class="legend-dash" style="background:currentColor"></i> SMA 50</span>
-          <span style="color:var(--violet)"><i class="legend-dash" style="background:currentColor"></i> SMA 200</span>
+        <div class="sc-px">
+          <span class="num sc-price">$${fmtPrice(s.price)}</span>
+          ${deltaEl(s.changePct)}
         </div>
-      </section>
-
-      <div class="stack">
-        <section class="panel" aria-labelledby="breadth-title">
-          <div class="panel-head">
-            <h3 id="breadth-title">Market breadth</h3>
-            <span class="panel-meta">${breadth.universe || 0} equities</span>
-          </div>
-          <div class="panel-body breadth-body">
-            <div class="breadth-figure">
-              <div class="gauge" style="width:112px;height:112px">
-                ${gaugeSvg(breadth.above50dma || 0, { size: 112 })}
-                <div class="gauge-val"><div><strong>${Math.round(breadth.above50dma || 0)}%</strong><span>above 50d</span></div></div>
-              </div>
-            </div>
-            <div class="breadth-stats">
-              <div class="breadth-stat"><span>Advancing</span><strong class="up">${breadth.advancers || 0}</strong></div>
-              <div class="breadth-stat"><span>Declining</span><strong class="down">${breadth.decliners || 0}</strong></div>
-              <div class="breadth-stat"><span>Unchanged</span><strong class="flat">${breadth.unchanged || 0}</strong></div>
-              <div class="breadth-stat"><span>Advance share</span><strong>${advancingPct.toFixed(0)}%</strong></div>
-            </div>
-          </div>
-        </section>
-
-        <section class="panel" aria-labelledby="sector-title">
-          <div class="panel-head">
-            <h3 id="sector-title">Sector session</h3>
-          </div>
-          <div class="panel-body" style="padding-block:var(--space-2)">
-            ${(d.sectors || []).map((s) => {
-              const max = Math.max(...d.sectors.map((x) => Math.abs(x.changePct || 0)), 0.5);
-              const w = Math.max(4, (Math.abs(s.changePct || 0) / max) * 100);
-              return `<div class="bar-row">
-                <span class="label">${esc(s.name)}</span>
-                <span class="bar-track"><i class="bar-fill" data-dir="${s.changePct >= 0 ? 'up' : 'down'}" data-w="${w}"></i></span>
-                <span class="val ${pctClass(s.changePct)}">${fmtPct(s.changePct)}</span>
-              </div>`;
-            }).join('')}
-          </div>
-        </section>
       </div>
-    </div>`)}
+      ${predictionChart(s, a)}
+      <div class="sc-foot">${stats}</div>
+      ${reason ? `<div class="sc-reason">${esc(reason)}</div>` : ''}
+    </a>
+    ${holdButton(s.symbol)}
+  </article>`;
+}
 
-    ${sectionHtml('picks', { eyebrow: 'Model output', title: 'Recommendations', meta: 'Ranked on predicted 21-day return as the on-device engine finishes forecasts.' }, `
-    <section class="panel" aria-labelledby="picks-title">
-      <div class="panel-head">
-        <h3 id="picks-title">Live recommendations</h3>
-        <span class="panel-meta" data-rank-meta>ranked on predicted return</span>
-      </div>
-      <div id="ml-picks">${topPicksHtml()}</div>
-      <div class="engine-foot">
-        <span><b data-engine-ranked>0</b> ranked</span>
-        <span><b data-engine-coverage>0%</b> scanned</span>
-        <span><b data-engine-rate>0/min</b> forecasts</span>
-        <span><b data-engine-queue>0</b> queued</span>
-      </div>
-    </section>`)}
+function cardListHtml(rows, empty, reasonOf = null) {
+  if (!rows.length) return `<p class="muted-line">${esc(empty)}</p>`;
+  return `<div class="card-list">${rows.map((row) => stockCardHtml(row.s || row, { reason: reasonOf ? reasonOf(row) : '' })).join('<hr class="mini-div">')}</div>`;
+}
 
-    ${sectionHtml('movers', { eyebrow: 'Session', title: 'Movers', meta: 'The biggest gains and falls across the universe today.' }, `
-    <div class="layout-split-even">
-      <section class="panel" aria-labelledby="gain-title">
-        <div class="panel-head">
-          <h3 id="gain-title"><span class="up">▲</span> Session leaders</h3>
-        </div>
-        <div class="mover-list">${gainers.map(moverRow).join('')}</div>
-      </section>
-      <section class="panel" aria-labelledby="lose-title">
-        <div class="panel-head">
-          <h3 id="lose-title"><span class="down">▼</span> Session laggards</h3>
-        </div>
-        <div class="mover-list">${losers.map(moverRow).join('')}</div>
-      </section>
-    </div>`)}
+/* ------------------------------------------------------------------ */
+/* Ranked lists shared by Home, Discover and the list pages            */
+/* ------------------------------------------------------------------ */
 
-    <div class="disclaimer">
-      Finanx is a research and visualisation tool. Scores and forecasts are statistical estimates derived from price history and company data, not investment advice. Markets involve risk; past behaviour does not guarantee future results.
-    </div>
+function forecastRows(direction) {
+  const scored = scoredList().filter((row) => Number.isFinite(row.a.exp21));
+  const sorted = scored.sort((x, y) => (direction === 'up' ? y.a.exp21 - x.a.exp21 : x.a.exp21 - y.a.exp21));
+  const pool = sorted.slice(0, 80).map((row) => ({ ...row, move: tiltedMove(row.a, newsTone(row.s.symbol, row.s.name)) }));
+  pool.sort((x, y) => (direction === 'up' ? y.move - x.move : x.move - y.move));
+  return pool.filter((row) => (direction === 'up' ? row.move > 0 : row.move < 0));
+}
+
+function moverRows(direction) {
+  const priced = (state.index?.stocks || []).filter((s) => Number.isFinite(s.changePct));
+  const sorted = priced.sort((a, b) => (direction === 'up' ? b.changePct - a.changePct : a.changePct - b.changePct));
+  return sorted.filter((s) => (direction === 'up' ? s.changePct > 0 : s.changePct < 0)).map((s) => ({ s, a: analysis(s.symbol) }));
+}
+
+function recommendedRows() {
+  return scoredList().sort((x, y) => y.a.score - x.a.score);
+}
+
+function opportunityRows() {
+  return scoredList()
+    .filter(({ s }) => Number.isFinite(s.high52) && s.high52 > 0 && Number.isFinite(s.price))
+    .map((row) => ({ ...row, off: ((row.s.high52 - row.s.price) / row.s.high52) * 100 }))
+    .filter((row) => row.off >= 12 && row.a.exp21 > 0 && row.a.score >= 52 && !/sell/.test(row.a.signal || ''))
+    .sort((x, y) => y.off - x.off);
+}
+
+function forYouRows() {
+  const sectors = new Set([...state.watch].map((sym) => stock(sym)?.sector).filter(Boolean));
+  return recommendedRows().filter(({ s }) => sectors.has(s.sector) && !state.watch.has(s.symbol));
+}
+
+const LISTS = {
+  up: { title: 'Positive forecasts', rows: () => forecastRows('up') },
+  down: { title: 'Negative forecasts', rows: () => forecastRows('down') },
+  gainers: { title: 'Positive movers', rows: () => moverRows('up') },
+  losers: { title: 'Negative movers', rows: () => moverRows('down') },
+  recommended: { title: 'Recommended', rows: recommendedRows },
+  opportunities: { title: 'Opportunities', rows: opportunityRows, reason: (row) => `${row.off.toFixed(0)}% below the 52-week high` },
+  foryou: { title: 'For you', rows: forYouRows, reason: ({ s }) => (s.sector ? `${s.sector}` : '') },
+};
+
+function listBlock(id, level, title, kind, empty) {
+  const def = LISTS[kind];
+  const rows = def.rows();
+  const shown = rows.slice(0, LIST_LIMIT);
+  const action = rows.length > LIST_LIMIT ? openLink(`#/list/${kind}`, `Open ${Math.min(rows.length, PAGE_LIMIT)}`) : '';
+  return sectionHtml(id, { title, level, actions: action }, cardListHtml(shown, empty, def.reason));
+}
+
+function viewList() {
+  const kind = state.route.param;
+  const def = LISTS[kind];
+  if (!def) return `<div class="view"><h1>Not found</h1><a class="open-link" href="#/markets">Home</a></div>`;
+  const rows = def.rows().slice(0, PAGE_LIMIT);
+  return `<div class="view">
+    <a class="back-link" href="#/markets">← Back</a>
+    <h1>${esc(def.title)}</h1>
+    <div id="list-body">${cardListHtml(rows, 'Nothing to show yet.', def.reason)}</div>
   </div>`;
 }
 
-function moverRow(s) {
-  return `<a class="mover-row" href="#/stock/${esc(s.symbol)}">
-    <span style="min-width:0">
-      <span class="sym" style="display:block">${esc(s.symbol)}</span>
-      <span class="co" style="display:block">${esc(s.name)}</span>
-    </span>
-    <span class="px">$${fmtPrice(s.price)}</span>
-    <span class="ch ${pctClass(s.changePct)}">${fmtPct(s.changePct)}</span>
+/* ------------------------------------------------------------------ */
+/* Suggested actions                                                   */
+/* ------------------------------------------------------------------ */
+
+function currentSuggestions() {
+  if (!state.index) return [];
+  return suggestActions({
+    stocks: state.index.stocks,
+    analysisOf: analysis,
+    newsItems: newsItems(),
+    watch: [...state.watch],
+    limit: 6,
+  });
+}
+
+function suggestionsHtml() {
+  const list = currentSuggestions();
+  if (!list.length) {
+    const ready = state.index && scoredList().length > 20;
+    return `<p class="muted-line">${ready ? 'No action needed right now.' : 'Waiting for forecasts…'}</p>`;
+  }
+  return `<ul class="suggest-list">${list.map((x) => {
+    const kind = x.action === 'buy' || x.action === 'add' ? 'buy' : x.action === 'sell' || x.action === 'trim' ? 'sell' : '';
+    return `<li class="suggest" data-tone="${x.tone}">
+      <div class="sg-head">
+        <a class="ticker-link sg-sym" href="#/stock/${esc(x.symbol)}">${esc(x.symbol)}</a>
+        <span class="sg-label" data-tone="${x.tone}">${esc(x.label)}</span>
+        ${kind ? `<button class="sg-rec" type="button" data-trade="${esc(x.symbol)}" data-kind="${kind}" ${x.fraction ? `data-fraction="${x.fraction}"` : ''}>Record</button>` : ''}
+      </div>
+      <p class="sg-text">${esc(x.text)}</p>
+    </li>`;
+  }).join('')}</ul>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Trade sheet (bought or sold)                                        */
+/* ------------------------------------------------------------------ */
+
+function openTradeSheet(symbol, kind = null, fraction = null) {
+  const s = stock(symbol);
+  if (!s) return;
+  document.querySelector('.sheet-backdrop')?.remove();
+  const position = positions().get(symbol);
+  const held = Boolean(position && position.open);
+  const mode = kind || (held ? 'sell' : 'buy');
+  const prefill = fraction && position?.shares ? Math.max(0.0001, +(position.shares * fraction).toFixed(4)) : '';
+  const wrap = document.createElement('div');
+  wrap.className = 'sheet-backdrop';
+  wrap.innerHTML = `<form class="sheet" role="dialog" aria-modal="true" aria-label="Record a trade" novalidate>
+    <h3>${esc(symbol)}</h3>
+    <div class="seg" role="group" aria-label="Trade type">
+      <button type="button" data-kind="buy" aria-pressed="${mode === 'buy'}">Bought</button>
+      <button type="button" data-kind="sell" aria-pressed="${mode === 'sell'}">Sold</button>
+    </div>
+    <label class="field"><span>Shares (optional)</span><input class="input num" name="shares" inputmode="decimal" placeholder="Optional" value="${prefill}" /></label>
+    <label class="field"><span>Price (optional)</span><input class="input num" name="price" inputmode="decimal" placeholder="$${fmtPrice(s.price)}" /></label>
+    <label class="field"><span>Date (optional)</span><input class="input num" name="date" type="date" max="${new Date().toISOString().slice(0, 10)}" /></label>
+    <div class="sheet-actions">
+      <button class="btn" type="button" data-cancel>Cancel</button>
+      <button class="btn btn-primary" type="submit">Confirm</button>
+    </div>
+  </form>`;
+  document.body.appendChild(wrap);
+  let current = mode;
+  const form = wrap.querySelector('form');
+  const close = () => wrap.remove();
+  wrap.addEventListener('click', (e) => { if (e.target === wrap) close(); });
+  form.querySelector('[data-cancel]').addEventListener('click', close);
+  form.querySelectorAll('[data-kind]').forEach((btn) => btn.addEventListener('click', () => {
+    current = btn.dataset.kind;
+    form.querySelectorAll('[data-kind]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+  }));
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const data = new FormData(form);
+    const date = String(data.get('date') || '');
+    addTrade({
+      symbol,
+      kind: current,
+      shares: data.get('shares') || null,
+      price: data.get('price') || s.price,
+      ts: date ? new Date(`${date}T12:00:00`).getTime() : Date.now(),
+    });
+    close();
+    toast(current === 'buy' ? `${symbol} marked as bought` : `${symbol} marked as sold`, current === 'buy' ? 'up' : 'default');
+    softRender();
+    refreshWatchlist();
+  });
+  setTimeout(() => form.querySelector('input')?.focus(), 30);
+}
+
+/* ------------------------------------------------------------------ */
+/* Views — Home                                                        */
+/* ------------------------------------------------------------------ */
+
+function recentsHtml() {
+  const items = recents().slice(0, 8);
+  const pages = [
+    ['Watchlist', '#/watchlist'], ['Discover', '#/discover'], ['Assistant', '#/assistant'], ['News', '#/news'],
+  ];
+  const chips = items.map((r) => (r.type === 'stock'
+    ? `<a class="qa" href="#/stock/${esc(r.id)}"><span class="qa-sym">${esc(r.id)}</span></a>`
+    : `<a class="qa" href="${esc(r.href)}">${esc(r.label)}</a>`));
+  const fixed = pages.filter(([label]) => !items.some((r) => r.type === 'page' && r.label === label)).map(([label, href]) => `<a class="qa qa-quiet" href="${href}">${label}</a>`);
+  return `<div class="qa-row">${chips.join('')}${fixed.join('')}</div>`;
+}
+
+function newsRowHtml(item) {
+  const title = item.title.length > 90 ? `${item.title.slice(0, 88).trimEnd()}…` : item.title;
+  const img = item.image
+    ? `<img src="${esc(item.image)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.style.display='none'" />`
+    : '';
+  return `<a class="news-row" href="#/news/${esc(item.id)}">
+    <span class="nr-media">${img}</span>
+    <span class="nr-title">${esc(title)}</span>
+    <span class="nr-pub">${esc(item.publisher || '')}</span>
   </a>`;
 }
 
-function topPicksHtml() {
+function newsBlockHtml(limit = 5) {
+  const items = newsItems().slice(0, limit);
+  return sectionHtml('news', { title: 'News', actions: openLink('#/news', 'Open news') },
+    items.length
+      ? `<div class="news-list">${items.map(newsRowHtml).join('<hr class="mini-div">')}</div>`
+      : '<p class="muted-line">Loading headlines…</p>');
+}
+
+function indexCardHtml(i) {
+  const up = i.changePct >= 0;
+  return `<article class="stock-card idx-card">
+    <div class="sc-main">
+      <div class="sc-top">
+        <div class="sc-id"><span class="sc-sym">${esc(i.name)}</span><span class="sc-name">${esc(i.symbol.replace('^', ''))}</span></div>
+        <div class="sc-px"><span class="num sc-price">${fmtIndex(i.price)}</span>${deltaEl(i.changePct)}</div>
+      </div>
+      <div class="pc-wrap">${sparkline(i.spark, { width: 320, height: 64, color: up ? 'var(--up)' : 'var(--down)' })}</div>
+    </div>
+  </article>`;
+}
+
+function marketBlockHtml() {
+  const d = state.index;
+  const breadth = d.breadth || {};
+  const sectors = d.sectors || [];
+  const max = Math.max(...sectors.map((x) => Math.abs(x.changePct || 0)), 0.5);
+  return sectionHtml('market', { title: 'Today’s market' }, `
+    <div class="cols-2">
+      <div class="card-list">${d.indices.map(indexCardHtml).join('<hr class="mini-div">')}</div>
+      <div>
+        <h3 class="sub-h">Sectors</h3>
+        <div class="sector-bars">${sectors.map((s) => {
+          const w = Math.max(4, (Math.abs(s.changePct || 0) / max) * 100);
+          return `<div class="bar-row"><span class="label">${esc(s.name)}</span><span class="bar-track"><i class="bar-fill" data-dir="${s.changePct >= 0 ? 'up' : 'down'}" data-w="${w}" style="width:${w.toFixed(1)}%"></i></span><span class="val num ${pctClass(s.changePct)}">${fmtPct(s.changePct)}</span></div>`;
+        }).join('')}</div>
+        <h3 class="sub-h">Breadth</h3>
+        <div class="breadth-line">
+          <span><b class="num up">${breadth.advancers || 0}</b> advancing</span>
+          <span><b class="num down">${breadth.decliners || 0}</b> declining</span>
+          <span><b class="num">${Math.round(breadth.above50dma || 0)}%</b> above 50d</span>
+        </div>
+      </div>
+    </div>`);
+}
+
+function viewMarkets() {
   if (!state.index) return '';
-  const ranked = engine.top(6);
-  if (ranked.length) {
-    return `<div class="pick-list">${ranked.map((r) => {
-      const s = stock(r.symbol) || { name: r.symbol, symbol: r.symbol };
-      return `<a class="pick-row" href="#/stock/${esc(r.symbol)}">
-        <span class="psym">${esc(r.symbol)}</span>
-        <span class="pname">${esc(s.name)}</span>
-        <span class="pscore">${Math.round(r.score)}</span>
-        <span class="pfc ${pctClass(r.exp21)}">${fmtPct(r.exp21 * 100, 1)}</span>
-        ${signalBadge(r.signal)}
-      </a>`;
-    }).join('')}</div>
-    <p class="pick-note">Ranked by expected 21-day return, weighted by model confidence. Re-ranks as the background engine finishes forecasts.</p>`;
-  }
+  return `
+  <div class="view home">
+    <h1>Welcome back!</h1>
 
-  const scored = state.index.stocks
-    .map((s) => ({ stock: s, a: analysis(s.symbol) }))
-    .filter((x) => x.a)
-    .sort((x, y) => y.a.score - x.a.score)
-    .slice(0, 5);
+    <div class="home-top">
+      <section class="blk home-actions" id="sect-actions">
+        <div class="blk-head"><h3>Suggested actions</h3></div>
+        <div id="suggest-body">${suggestionsHtml()}</div>
+      </section>
+      <section class="blk home-brief" id="sect-brief">
+        <div class="blk-head"><h3>Daily brief</h3></div>
+        <div class="brief-text" id="brief-text">${renderMarkdown(briefingText(), knownTicker)}</div>
+      </section>
+    </div>
 
-  if (!scored.length) {
-    return `<div class="panel-body">
-      <div class="skel skel-line" style="width:70%"></div>
-      <div class="skel skel-line" style="width:90%"></div>
-      <div class="skel skel-line" style="width:55%"></div>
-      <p class="scan-status" style="margin-top:var(--space-4)"><span class="scan-track"><i data-scan-bar></i></span><span data-scan-text>Scoring…</span></p>
-    </div>`;
-  }
+    <hr class="div" />
+    ${sectionHtml('quick', { title: 'Quick actions', level: 3 }, recentsHtml())}
 
-  return `<div class="pick-list">${scored.map(({ stock: s, a }) => `
-    <a class="pick-row" href="#/stock/${esc(s.symbol)}">
-      <span class="psym">${esc(s.symbol)}</span>
-      <span class="pname">${esc(s.name)}</span>
-      <span class="pscore">${Math.round(a.score)}</span>
-      <span class="pfc ${pctClass(a.exp21)}">${fmtPct(a.exp21 * 100, 1)}</span>
-      ${signalBadge(a.signal)}
-    </a>`).join('')}</div>`;
+    <hr class="div" />
+    ${newsBlockHtml(5)}
+
+    <hr class="div" />
+    <section class="blk" id="sect-forecasts">
+      <div class="blk-head"><h2>Forecasts</h2></div>
+      <div class="cols-2">
+        <div id="fc-up">${listBlock('fc-pos', 3, 'Positive', 'up', 'Forecasts appear as the engine scores names.')}</div>
+        <div id="fc-down">${listBlock('fc-neg', 3, 'Negative', 'down', 'No negative forecasts yet.')}</div>
+      </div>
+    </section>
+
+    <hr class="div" />
+    <section class="blk" id="sect-movers">
+      <div class="blk-head"><h2>Movers</h2></div>
+      <div class="cols-2">
+        <div id="mv-up">${listBlock('mv-pos', 3, 'Positive', 'gainers', 'No gainers yet.')}</div>
+        <div id="mv-down">${listBlock('mv-neg', 3, 'Negative', 'losers', 'No decliners yet.')}</div>
+      </div>
+    </section>
+
+    <hr class="div" />
+    ${marketBlockHtml()}
+
+    <p class="fine-print">Finanx is a research tool. Forecasts are statistical estimates, not investment advice.</p>
+  </div>`;
 }
 
 function refreshMarketLists() {
-  patch($('#ml-picks'), topPicksHtml(), { reorder: allowReorder('picks', 15000) });
+  const body = $('#suggest-body');
+  if (body) patch(body, suggestionsHtml());
+  [['fc-up', 'fc-pos', 'Positive', 'up', 'Forecasts appear as the engine scores names.'],
+    ['fc-down', 'fc-neg', 'Negative', 'down', 'No negative forecasts yet.']].forEach(([wrap, id, title, kind, empty]) => {
+    const el = document.getElementById(wrap);
+    if (el) patch(el, listBlock(id, 3, title, kind, empty), { reorder: allowReorder(wrap, 20000) });
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Views — Watchlist                                                   */
+/* ------------------------------------------------------------------ */
+
+function viewWatchlist() {
+  return `
+  <div class="view">
+    <h1>Watchlist</h1>
+    <section class="blk" id="sect-wl-actions">
+      <div class="blk-head"><h3>Suggested actions</h3></div>
+      <div id="wl-suggest">${suggestionsHtml()}</div>
+    </section>
+    <hr class="div" />
+    <section class="blk" id="sect-add">
+      <div class="blk-head"><h3>Add bought stock</h3></div>
+      <form class="add-form" id="add-form" novalidate>
+        <input class="input num" name="symbol" placeholder="Ticker" autocapitalize="characters" autocomplete="off" aria-label="Ticker" required />
+        <input class="input num" name="shares" inputmode="decimal" placeholder="Shares" aria-label="Shares (optional)" />
+        <input class="input num" name="date" type="date" aria-label="Date (optional, blank is now)" max="${new Date().toISOString().slice(0, 10)}" />
+        <div class="seg" role="group" aria-label="Trade type">
+          <button type="button" data-kind="buy" aria-pressed="true">Bought</button>
+          <button type="button" data-kind="sell" aria-pressed="false">Sold</button>
+        </div>
+        <button class="btn btn-primary" type="submit">Add</button>
+      </form>
+      <div id="holdings">${holdingsHtml()}</div>
+    </section>
+    <hr class="div" />
+    <section class="blk" id="sect-watching">
+      <div class="blk-head"><h3>Watching</h3><button class="open-link" type="button" data-open-search>Add tickers</button></div>
+      <div id="watch-content">${watchContent([...state.watch].filter((s) => stock(s)))}</div>
+    </section>
+  </div>`;
+}
+
+function holdingsHtml() {
+  const open = openPositions().filter((p) => stock(p.symbol));
+  if (!open.length) return '';
+  return `<div class="holdings">${open.map((p) => {
+    const s = stock(p.symbol);
+    const pl = p.cost ? s.price / p.cost - 1 : null;
+    return `<div class="hold-row">
+      <a class="ticker-link" href="#/stock/${esc(p.symbol)}">${esc(p.symbol)}</a>
+      <span class="num">${p.known && p.shares ? `${+p.shares.toFixed(4)} sh` : 'shares not set'}</span>
+      <span class="num">${p.cost ? `cost $${fmtPrice(p.cost)}` : ''}</span>
+      <span class="num ${pl === null ? '' : pctClass(pl)}">${pl === null ? '' : fmtPct(pl * 100, 1)}</span>
+      <button class="link-btn" type="button" data-trade="${esc(p.symbol)}" data-kind="sell">Sold</button>
+    </div>`;
+  }).join('')}</div>`;
+}
+
+function watchContent(symbols) {
+  if (!symbols.length) return '<p class="muted-line">Nothing watched yet. Star a ticker from any stock page.</p>';
+  return `<div class="card-list">${symbols.map((sym) => stockCardHtml(stock(sym))).join('<hr class="mini-div">')}</div>`;
+}
+
+function refreshWatchlist() {
+  const el = $('#watch-content');
+  if (!el) return;
+  patch(el, watchContent([...state.watch].filter((s) => stock(s))));
+  const sg = $('#wl-suggest');
+  if (sg) patch(sg, suggestionsHtml());
+  const h = $('#holdings');
+  if (h) patch(h, holdingsHtml());
+  bindStars();
+}
+
+function mountWatchlist() {
+  let kind = 'buy';
+  const form = $('#add-form');
+  if (!form) return;
+  form.querySelectorAll('[data-kind]').forEach((btn) => btn.addEventListener('click', () => {
+    kind = btn.dataset.kind;
+    form.querySelectorAll('[data-kind]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+  }));
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const data = new FormData(form);
+    const symbol = String(data.get('symbol') || '').trim().toUpperCase().replace(/^\$/, '');
+    const s = stock(symbol);
+    if (!s) { toast(symbol ? `${symbol} is not in the universe` : 'Enter a ticker', 'down'); return; }
+    const date = String(data.get('date') || '');
+    addTrade({ symbol, kind, shares: data.get('shares') || null, price: s.price, ts: date ? new Date(`${date}T12:00:00`).getTime() : Date.now() });
+    form.reset();
+    toast(kind === 'buy' ? `${symbol} marked as bought` : `${symbol} marked as sold`, kind === 'buy' ? 'up' : 'default');
+    softRender();
+    refreshWatchlist();
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -1224,81 +1432,6 @@ function peersHtml(symbol, sector) {
 /* Views — Watchlist                                                  */
 /* ------------------------------------------------------------------ */
 
-function viewWatchlist() {
-  const symbols = [...state.watch].filter((s) => stock(s));
-  return `
-  <div class="view">
-    <div class="view-head">
-      <div>
-        <p class="eyebrow">Tracked names</p>
-        <h1>Watchlist</h1>
-        <p class="view-sub">Your saved tickers with live model signals. Stored on this device.</p>
-      </div>
-      <div class="view-actions">
-        <button class="btn btn-sm" type="button" data-open-search>Add tickers</button>
-      </div>
-    </div>
-    <div id="watch-content">${watchContent(symbols)}</div>
-  </div>`;
-}
-
-function watchContent(symbols) {
-  if (!symbols.length) {
-    return `<div class="empty">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l2.5 5.3 5.5.7-4 4 1 5.5-5-2.8-5 2.8 1-5.5-4-4 5.5-.7z"/></svg>
-      <h3>Your watchlist is empty</h3>
-      <p>Star a ticker from any stock page to track its signal here.</p>
-      <button class="btn btn-primary" type="button" data-open-search>Search stocks</button>
-    </div>`;
-  }
-  const rows = symbols.map((sym) => ({ sym, s: stock(sym), a: analysis(sym) }));
-  const scored = rows.filter((r) => r.a);
-  const avgScore = scored.length ? scored.reduce((t, r) => t + r.a.score, 0) / scored.length : null;
-  const bulls = scored.filter((r) => r.a.score >= 58).length;
-  const avg30 = scored.length ? scored.reduce((t, r) => t + r.a.exp21, 0) / scored.length : null;
-  const leader = rows.slice().sort((x, y) => y.s.changePct - x.s.changePct)[0];
-
-  const summary = `<section class="panel" style="margin-bottom:var(--space-5)">
-    <div class="panel-head"><h2>Watchlist summary</h2><span class="panel-meta">${scored.length} of ${symbols.length} scored</span></div>
-    <dl class="stat-grid">
-      <div class="stat"><dt>Average score</dt><dd>${avgScore === null ? '—' : Math.round(avgScore)}</dd></div>
-      <div class="stat"><dt>Bullish signals</dt><dd>${bulls} / ${scored.length || 0}</dd></div>
-      <div class="stat"><dt>Average 30d forecast</dt><dd class="${avg30 === null ? '' : pctClass(avg30)}">${avg30 === null ? '—' : fmtPct(avg30 * 100, 1)}</dd></div>
-      <div class="stat"><dt>Today's leader</dt><dd>${esc(leader.s.symbol)} <span class="${pctClass(leader.s.changePct)}">${fmtPct(leader.s.changePct)}</span></dd></div>
-    </dl>
-  </section>`;
-
-  return `${summary}<div class="watch-grid stagger card-grid">${symbols.map((sym) => {
-    const s = stock(sym);
-    const a = analysis(sym);
-    return `<a class="watch-card" href="#/stock/${esc(sym)}">
-      <div class="top">
-        <div style="min-width:0">
-          <div class="sym">${esc(sym)}</div>
-          <div class="nm">${esc(s.name)}</div>
-        </div>
-        ${starButton(sym)}
-      </div>
-      <div class="px">$${fmtPrice(s.price)} ${deltaEl(s.changePct)}</div>
-      <div class="spark">${sparkline(s.spark, { width: 220, height: 34 })}</div>
-      <div class="foot">
-        ${signalBadge(a ? a.signal : 'scan')}
-        <span class="mono" style="font-size:0.6875rem;color:${a && a.exp21 >= 0 ? 'var(--up)' : a ? 'var(--down)' : 'var(--text-faint)'}">
-          ${a ? `30d ${fmtPct(a.exp21 * 100, 1)}` : 'scoring…'}
-        </span>
-      </div>
-    </a>`;
-  }).join('')}</div>`;
-}
-
-function refreshWatchlist() {
-  const el = $('#watch-content');
-  if (!el) return;
-  const symbols = [...state.watch].filter((s) => stock(s));
-  patch(el, watchContent(symbols));
-  bindStars();
-}
-
 /* ------------------------------------------------------------------ */
 /* Views — Method                                                     */
 /* ------------------------------------------------------------------ */
@@ -1331,13 +1464,6 @@ function clockOf(ms) {
   }
 }
 
-const SETTINGS_SECTIONS = [
-  ['appearance', 'Appearance'],
-  ['assistant', 'Assistant'],
-  ['cache', 'Cached forecasts'],
-  ['offline', 'Offline'],
-  ['about', 'About'],
-];
 
 function viewSettings() {
   const theme = currentTheme();
@@ -1345,17 +1471,14 @@ function viewSettings() {
   <div class="view">
     <div class="view-head">
       <div>
-        <p class="eyebrow">This device</p>
         <h1>Settings</h1>
-        <p class="view-sub">What Finanx keeps on this device, how much space it takes, and how the assistant talks to its model.</p>
       </div>
     </div>
 
-    ${sectionNavHtml('settings', SETTINGS_SECTIONS)}
 
-    ${sectionHtml('appearance', { eyebrow: 'Display', title: 'Appearance' }, `
+    ${sectionHtml('appearance', { title: 'Appearance' }, `
     <section class="panel">
-      <div class="panel-head"><h3>Colour theme</h3><span class="panel-meta">follows your system until you choose</span></div>
+      <div class="panel-head"><h3>Colour theme</h3></div>
       <div class="panel-body">
         <div class="segmented" role="group" aria-label="Colour theme">
           <button type="button" data-theme-set="dark" aria-pressed="${theme === 'dark'}">Dark</button>
@@ -1364,16 +1487,15 @@ function viewSettings() {
       </div>
     </section>`)}
 
-    ${sectionHtml('assistant', { eyebrow: 'Chat and briefings', title: 'Assistant' }, `<div class="asst-settings" id="asst-settings">${assistantSettingsHtml()}</div>`)}
+    ${sectionHtml('assistant', { title: 'Assistant' }, `<div class="asst-settings" id="asst-settings">${assistantSettingsHtml()}</div>`)}
 
-    ${sectionHtml('cache', { eyebrow: 'Storage', title: 'Cached forecasts' }, `
+    ${sectionHtml('cache', { title: 'Cached forecasts' }, `
     <section class="panel">
       <div class="panel-head">
         <h3>On this device</h3>
         <span class="panel-meta" id="cs-stamp">Reading device storage…</span>
       </div>
       <div class="panel-body">
-        <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-4)">Each forecast is stored in this browser for twelve hours, or until the live price moves far enough to invalidate it. The newest few are previewed here.</p>
         <div id="cache-summary"></div>
         <div class="table-wrap" style="margin-top:var(--space-4)">
           <table class="data-table data-table-compact" aria-label="Recent cached forecasts">
@@ -1395,19 +1517,17 @@ function viewSettings() {
       </div>
     </section>`)}
 
-    ${sectionHtml('offline', { eyebrow: 'App', title: 'Offline and install' }, `
+    ${sectionHtml('offline', { title: 'Offline and install' }, `
     <section class="panel">
-      <div class="panel-head"><h3>Progressive web app</h3><span class="panel-meta">progressive web app</span></div>
+      <div class="panel-head"><h3>Progressive web app</h3></div>
       <div class="panel-body">
-        <p class="prose" style="font-size:var(--text-sm)">Installing Finanx keeps the app shell, the latest market snapshot and your cached forecasts available without a connection. Use your browser's install control, or the install button in the header when it appears.</p>
       </div>
     </section>`)}
 
-    ${sectionHtml('about', { eyebrow: 'Finanx', title: 'About' }, `
+    ${sectionHtml('about', { title: 'About' }, `
     <section class="panel">
       <div class="panel-head"><h3>Legal and background</h3><span class="panel-meta">last updated ${esc(UPDATED)}</span></div>
       <div class="panel-body">
-        <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-4)">Finanx is an educational market research tool. It scores US equities with a machine-learning ensemble that runs entirely in your browser, over price history published from yfinance. It is not a broker, it does not hold money, and it cannot place orders.</p>
         <div class="legal-actions">
           <a class="btn btn-sm" href="#/about">About Finanx</a>
           <a class="btn btn-sm" href="#/terms">Terms of service</a>
@@ -1432,7 +1552,7 @@ const SHARE_ROWS = [
 
 function toggleRow(id, label, hint, on) {
   return `<label class="toggle-row">
-    <span class="toggle-copy"><strong>${esc(label)}</strong><small>${esc(hint)}</small></span>
+    <span class="toggle-copy"><strong>${esc(label)}</strong></span>
     <input class="switch" type="checkbox" data-pref="${esc(id)}" ${on ? 'checked' : ''} role="switch" />
   </label>`;
 }
@@ -1469,9 +1589,6 @@ function assistantSettingsHtml() {
             <button class="btn btn-sm" id="asst-key-clear" type="button" ${keyValue ? '' : 'disabled'}>Remove</button>
           </span>
         </label>` : ''}
-        <p class="scan-status" data-note>${def.builtin
-          ? 'The included Z.AI free-tier model needs nothing from you. Pick another provider to use your own account instead.'
-          : `Your key is saved only in this browser and is sent only to ${def.custom ? 'the endpoint above' : def.short}. It is never sent to Finanx. Providers bill your own account. ${def.native ? 'Calls go straight from the browser.' : ''}`}</p>
         <div class="asst-actions">
           <button class="btn btn-sm btn-primary" id="asst-test" type="button">Test connection</button>
           <a class="btn btn-sm" href="#/assistant">Open assistant</a>
@@ -1481,15 +1598,14 @@ function assistantSettingsHtml() {
     </section>
 
     <section class="panel">
-      <div class="panel-head"><h3>Data access</h3><span class="panel-meta">what the model can see</span></div>
+      <div class="panel-head"><h3>Data access</h3></div>
       <div class="panel-body asst-form">
-        <p class="scan-status" data-note>Your messages and anything switched on below are sent from this browser to ${esc(def.custom ? 'your endpoint' : def.short)} with each request. Anything switched off is never included.</p>
         ${SHARE_ROWS.map(([id, label, hint]) => toggleRow(`share.${id}`, label, hint, prefs.share[id])).join('')}
       </div>
     </section>
 
     <section class="panel">
-      <div class="panel-head"><h3>Your settings</h3><span class="panel-meta">behaviour and privacy</span></div>
+      <div class="panel-head"><h3>Your settings</h3></div>
       <div class="panel-body asst-form">
         <label class="field"><span>Answer length</span>
           <span class="segmented" role="group" aria-label="Answer length">
@@ -1746,9 +1862,7 @@ function viewModel() {
   <div class="view">
     <div class="view-head">
       <div>
-        <p class="eyebrow">Architecture</p>
         <h1>How Finanx works</h1>
-        <p class="view-sub">A static-first PWA: yfinance snapshots on a schedule, machine learning in a Web Worker, zero server in the loop.</p>
       </div>
       <div class="view-actions">
         <a class="btn btn-sm" href="#/settings">Settings</a>
@@ -1987,9 +2101,25 @@ async function mountBacktestChart(containerId, symbol) {
   state.charts.push(chart);
 }
 
+const PAGE_LABELS = { watchlist: 'Watchlist', discover: 'Discover', assistant: 'Assistant', news: 'News', settings: 'Settings' };
+
+function trackVisit(route) {
+  if (route.name === 'stock') pushRecent({ type: 'stock', id: route.param });
+  else if (PAGE_LABELS[route.name]) pushRecent({ type: 'page', id: route.name, label: PAGE_LABELS[route.name], href: `#/${route.name}` });
+}
+
+function bindTrades() {
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-trade]');
+    if (!btn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openTradeSheet(btn.dataset.trade, btn.dataset.kind || null, Number(btn.dataset.fraction) || null);
+  }, true);
+}
+
 function mountView() {
   state.loadToken++;
-  if (spyCleanup) { spyCleanup(); spyCleanup = null; }
   clearInterval(state.cacheTimer);
   clearInterval(state.discoverTimer);
   hideTooltip();
@@ -1997,32 +2127,15 @@ function mountView() {
 
   const route = state.route;
 
-  if (route.name === 'markets') {
-    mountPriceChart('market-chart', 'SPY', { showMA: true });
-    $$('[data-market-range]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.range = btn.dataset.marketRange;
-        $$('[data-market-range]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
-        destroyCharts();
-        mountPriceChart('market-chart', 'SPY', { showMA: true });
-      });
-    });
+  if (route.name === 'markets' || route.name === 'discover') {
     requestAnimationFrame(() => {
       $$('.bar-fill[data-w]').forEach((el) => { el.style.width = `${el.dataset.w}%`; });
     });
   }
 
-  if (route.name === 'markets') {
-    $('#brief-follow')?.addEventListener('click', () => startBriefFollowUp());
-    $('#brief-more')?.addEventListener('click', () => {
-      const text = $('#brief-text');
-      if (!text) return;
-      text.classList.toggle('is-clamped');
-      ensureBriefToggle();
-    });
-    ensureBriefToggle();
-    ensureAiBriefing();
-  }
+  if (route.name === 'markets') ensureAiBriefing();
+
+  trackVisit(route);
 
   if (route.name === 'stock') {
     mountStockView(route.param);
@@ -2046,13 +2159,13 @@ function mountView() {
 
   if (route.name === 'watchlist') {
     bindStars();
+    mountWatchlist();
   }
 
   if (route.name === 'settings') {
     mountSettings();
   }
 
-  if (['markets', 'discover', 'settings'].includes(route.name)) mountSectionNav(route.name);
 }
 
 function mountStockView(symbol) {
@@ -2139,33 +2252,20 @@ function newsCardHtml(item, opts = {}) {
   </a>`;
 }
 
-function newsSectionHtml(limit = 5) {
-  const items = newsItems().slice(0, limit);
-  return sectionHtml('news', {
-    eyebrow: 'From the wires',
-    title: 'Market news',
-    actions: '<a class="btn btn-sm" href="#/news">Open news</a>',
-  }, items.length
-    ? `<div class="news-grid">${items.map((i) => newsCardHtml(i)).join('')}</div>`
-    : `<div class="panel"><div class="panel-body"><div class="skel skel-line" style="width:70%"></div><div class="skel skel-line" style="width:45%"></div><div class="skel skel-line" style="width:55%"></div></div></div>`);
-}
-
 function viewNews() {
   const items = newsItems();
   return `
   <div class="view">
     <div class="view-head">
       <div>
-        <p class="eyebrow">Headlines · ${items.length} stories</p>
         <h1>News</h1>
-        <p class="view-sub">Business and market reporting from the wires, with the Finanx context attached to every story.</p>
       </div>
       <div class="view-actions">
         <a class="btn btn-sm" href="#/discover">Discover</a>
       </div>
     </div>
     ${items.length
-      ? `<div class="news-grid news-grid-wide">${items.map((i) => newsCardHtml(i)).join('')}</div>`
+      ? `<div class="news-list">${items.map(newsRowHtml).join('<hr class="mini-div">')}</div>`
       : `<div class="empty"><h3>No stories loaded</h3><p>News arrives with the scheduled data refresh. Check back after the next update.</p></div>`}
     <div class="disclaimer">Headlines, standfirsts and images belong to their publishers and link back to the original story.</div>
   </div>`;
@@ -2186,7 +2286,6 @@ function viewArticle() {
     <a class="back-link" href="#/news">← All news</a>
     <article>
       <header class="article-head">
-        <p class="eyebrow">${esc(item.publisher || 'News')}</p>
         <h1>${esc(item.title)}</h1>
         <p class="article-byline">
           ${item.author ? `<span>By ${esc(item.author)}</span>` : ''}
@@ -2256,11 +2355,10 @@ function localBriefing() {
     ? `The model's strongest idea today is **$${pick.symbol}**, scoring ${Math.round(pick.score)} with a 21-day expected move of ${Number.isFinite(pick.exp21) ? fmtPct(pick.exp21 * 100, 1) : 'n/a'}. A sensible position is ${pick.size}% of a diversified book, not a concentrated bet.`
     : 'The ensemble is still working through the universe, so ranked ideas land shortly.';
   const tape = `The tape is trading ${dir}. ${f.spy ? `The ${f.spy.name} is ${fmtPct(f.spy.changePct)} at ${fmtIndex(f.spy.price)}` : 'Index data is loading'}, with ${b.advancers || 0} names advancing against ${b.decliners || 0} declining and ${Math.round(b.above50dma || 0)}% above their 50-day average. ${leaders ? `Session leaders include ${leaders}. ` : ''}${sectorLine}`;
-  const risk = 'The risk is breadth: if advancers roll over, single-name strength rarely holds. Sizes are guidance, and forecasts are ranges rather than promises.';
-  return [open, '', tape, '', risk].join('\n');
+  return [open, '', tape].join('\n');
 }
 
-const BRIEF_KEY = 'finanx.brief.v2';
+const BRIEF_KEY = 'finanx.brief.v3';
 
 function readBriefCache() {
   try {
@@ -2271,7 +2369,7 @@ function readBriefCache() {
 
 function briefingText() {
   const cached = readBriefCache();
-  if (cached && cached.stamp && cached.stamp === state.index?.generatedAt && cached.text) return cached.text;
+  if (cached && cached.text && Number.isFinite(cached.at) && Date.now() - cached.at < BRIEF_EVERY) return cached.text;
   return localBriefing();
 }
 
@@ -2302,143 +2400,74 @@ function briefPick() {
   return { ...p, size, name: stock(p.symbol)?.name || p.symbol };
 }
 
-function briefSummaryText() {
-  const el = document.querySelector('#brief-text');
-  if (!el) return briefingText();
-  const clone = el.cloneNode(true);
-  clone.querySelectorAll('.brief-note').forEach((node) => node.remove());
-  const blocks = [...clone.querySelectorAll('p, li')]
-    .map((node) => node.textContent.trim())
-    .filter(Boolean);
-  const text = (blocks.length ? blocks.join('\n\n') : clone.textContent.trim()).trim();
-  return text || briefingText();
+const BRIEF_EVERY = 60 * 60 * 1000;
+
+/** Keep the model's wording but strip anything that would render as clutter. */
+function cleanBrief(text) {
+  return String(text || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s*(?:[-*•]|\d+[.)])\s+/gm, '')
+    .replace(/\[([^\]]+)\]\((?:https?:\/\/|#)[^)\s]*\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/\*\*/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
-function startBriefFollowUp() {
-  const summary = briefSummaryText();
-  const session = newSession('Briefing follow up');
-  session.messages.push({
-    role: 'user',
-    content: `Here is today's Finanx briefing:\n\n${summary}\n\nWhat should I watch from here?`,
-  });
-  state.chat.sessions.unshift(session);
-  state.chat.activeId = session.id;
-  saveSessions(state.chat.sessions);
-  if (location.hash === '#/assistant') render();
-  else location.hash = '#/assistant';
-  window.setTimeout(() => requestReply(session), 120);
+function briefIsFresh() {
+  const cached = readBriefCache();
+  return Boolean(cached && cached.text && Number.isFinite(cached.at) && Date.now() - cached.at < BRIEF_EVERY && (cached.via || 'zai') === prefs.provider);
 }
 
-function briefToggleHtml() {
-  return `<button class="link-btn brief-more" id="brief-more" type="button">Show full text</button>`;
-}
-
-function briefCallHtml() {
-  const pick = briefPick();
-  if (!pick) return '';
-  const exp = Number.isFinite(pick.exp21) ? fmtPct(pick.exp21 * 100, 1) : '—';
-  return `<div class="brief-call">
-    <div class="brief-call-main">
-      <span class="brief-call-label">Top model pick</span>
-      <a class="brief-call-sym" href="#/stock/${esc(pick.symbol)}">$${esc(pick.symbol)}</a>
-      <span class="brief-call-name">${esc(pick.name)}</span>
-    </div>
-    <dl class="brief-call-stats">
-      <div><dt>Score</dt><dd>${Math.round(pick.score)}</dd></div>
-      <div><dt>30d view</dt><dd class="${pctClass(pick.exp21)}">${exp}</dd></div>
-      <div><dt>Suggested size</dt><dd>${pick.size}%</dd></div>
-    </dl>
-    <p class="brief-call-note">Position size is guidance for a diversified book, not a recommendation to concentrate.</p>
-  </div>`;
-}
-
-function ensureBriefToggle() {
-  const text = document.querySelector('#brief-text');
-  const more = document.querySelector('#brief-more');
-  if (!text || !more) return;
-  const overflows = text.scrollHeight - text.clientHeight > 4;
-  more.hidden = !overflows && text.classList.contains('is-clamped');
-  if (!text.classList.contains('is-clamped')) more.hidden = true;
-  more.textContent = text.classList.contains('is-clamped') ? 'Show full text' : 'Show less';
-}
-
-function paintBriefText(text, { note = '' } = {}) {
+function paintBriefText(text) {
   const target = document.querySelector('#brief-text');
-  if (!target) return;
-  target.classList.add('is-clamped');
-  target.innerHTML = renderMarkdown(text, knownTicker) + note;
-  ensureBriefToggle();
+  if (target) target.innerHTML = renderMarkdown(text, knownTicker);
 }
 
 async function ensureAiBriefing(force = false) {
   if (!briefingAllowed() || !state.index) return;
-  const cached = readBriefCache();
-  const hasCache = cached && cached.stamp === state.index.generatedAt && cached.text && (cached.via || 'zai') === prefs.provider;
-  if (!force && hasCache) {
-    paintBriefText(cached.text);
-    const stamp = document.querySelector('#brief-stamp');
-    if (stamp) stamp.textContent = `written by ${providerName()}`;
-    return;
-  }
+  if (!force && briefIsFresh()) { paintBriefText(readBriefCache().text); return; }
   if (state.briefBusy) return;
   if (!force && Date.now() < (state.briefRetryAt || 0)) return;
-  const body = document.querySelector('#brief-body');
-  if (!body) return;
   state.briefBusy = true;
-  body.setAttribute('data-busy', 'true');
-  const stampBusy = document.querySelector('#brief-stamp');
-  if (stampBusy) stampBusy.textContent = `writing with ${providerName()}…`;
   const pick = briefPick();
   const sizeNote = pick ? `The model ranks $${pick.symbol} highest today. Suggested position size is ${pick.size}% of a diversified book.` : '';
   try {
-    const text = await askZai({
+    const raw = await askZai({
       timeout: 30000,
       thinking: 'off',
       messages: [
         {
           role: 'system',
-          content: 'You are Finanx Assistant, an equity market analyst writing the compact opening briefing inside a research app. Use the supplied snapshot only. Write 90 to 120 words in two short paragraphs, no headings and no bullet lists. Open with the single strongest idea from the model rankings and the suggested position size as a percentage of a diversified book. Never invent share counts or dollar allocations. Then the market backdrop and one concrete risk. Bold every ticker like **$NVDA**. Be specific with numbers from the snapshot. No disclaimers beyond a short closing clause.',
+          content: 'You are Finanx Assistant writing a short daily brief inside a research app. Use the supplied snapshot only. Write 60 to 90 words as plain prose in one or two short paragraphs. No headings, no bullet lists, no markdown links and no URLs. Write each ticker exactly like $NVDA, with no spaces and no bold. Open with the strongest idea from the model rankings, mention any suggested action for the holdings shown, then the market backdrop and one concrete risk. Never invent share counts or dollar allocations. End with a very short clause that this is not advice.',
         },
-        { role: 'user', content: `Write today's compact briefing from this snapshot. ${sizeNote}\n\n${briefingContext()}` },
+        { role: 'user', content: `Write the brief from this snapshot. ${sizeNote}\n\n${briefingContext()}` },
       ],
     });
+    const text = cleanBrief(raw);
+    if (!text) throw new Error('empty reply');
     try {
-      localStorage.setItem(BRIEF_KEY, JSON.stringify({ stamp: state.index.generatedAt, text, via: prefs.provider }));
+      localStorage.setItem(BRIEF_KEY, JSON.stringify({ at: Date.now(), stamp: state.index.generatedAt, text, via: prefs.provider }));
     } catch { /* storage full */ }
-    const stamp = document.querySelector('#brief-stamp');
-    if (stamp) stamp.textContent = `written by ${providerName()}`;
     paintBriefText(text);
     state.briefRetryAt = 0;
-  } catch (error) {
-    const busy = /429|overloaded|1305|rate limit|timed out/i.test(error?.message || '');
-    const stamp = document.querySelector('#brief-stamp');
-    if (stamp) stamp.textContent = busy ? `${providerName()} busy` : `${providerName()} unavailable`;
-    const note = `<p class="brief-note">${busy ? `${providerName()} is busy right now, so this is the on-device summary.` : `${providerName()} could not be reached just now, so this is the on-device summary.`}</p>`;
-    const target = document.querySelector('#brief-text');
-    if (target && !target.querySelector('.brief-note')) target.insertAdjacentHTML('beforeend', note);
+  } catch {
     state.briefRetryAt = Date.now() + 4 * 60 * 1000;
   } finally {
     state.briefBusy = false;
-    body.removeAttribute('data-busy');
   }
 }
 
-function briefingPanelHtml() {
-  return `<section class="panel assistant-panel brief-panel" aria-labelledby="brief-title">
-    <div class="panel-head">
-      <h3 id="brief-title">Finanx Assistant</h3>
-      <span class="panel-meta" id="brief-stamp">${briefingAllowed() ? 'market briefing' : 'on-device summary'}</span>
-    </div>
-    <div class="panel-body brief-body" id="brief-body">
-      ${briefCallHtml()}
-      <div class="brief-text is-clamped" id="brief-text">${renderMarkdown(briefingText(), knownTicker)}</div>
-      ${briefToggleHtml()}
-    </div>
-    <div class="panel-foot">
-      <button class="btn btn-sm btn-primary" id="brief-follow" type="button">Follow up</button>
-      <span class="panel-foot-note">Opens a chat with this briefing</span>
-    </div>
-  </section>`;
+/* Rewrite the brief every hour, on any page, and retry soon after a failure. */
+function startBriefClock() {
+  clearInterval(state.briefTimer);
+  state.briefTimer = setInterval(() => {
+    if (!state.index || document.hidden) return;
+    if (!briefIsFresh() && Date.now() >= (state.briefRetryAt || 0)) ensureAiBriefing(true);
+  }, 60 * 1000);
+  setTimeout(() => { if (!briefIsFresh()) ensureAiBriefing(true); }, 4000);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2452,183 +2481,86 @@ function scoredList() {
     .filter((x) => x.a && Number.isFinite(x.a.score));
 }
 
-function discoverCardHtml(row, reason = '') {
-  const { s, a } = row;
-  const score = a && Number.isFinite(a.score) ? Math.round(a.score) : null;
-  const exp = a && Number.isFinite(a.exp21) ? fmtPct(a.exp21 * 100, 1) : null;
-  return `<a class="watch-card disc-card" href="#/stock/${esc(s.symbol)}">
-    <div class="top">
-      <div style="min-width:0">
-        <div class="sym">${esc(s.symbol)}</div>
-        <div class="nm">${esc(s.name)}</div>
-      </div>
-      ${score === null ? '' : `<span class="disc-score" title="Model score">${score}</span>`}
-    </div>
-    <div class="px">$${fmtPrice(s.price)} ${deltaEl(s.changePct)}</div>
-    <div class="spark">${sparkline(s.spark, { width: 220, height: 34 })}</div>
-    <div class="foot">
-      ${signalBadge(a ? a.signal : 'scan')}
-      <span class="disc-exp ${a && a.exp21 >= 0 ? 'up' : a ? 'down' : ''}">${exp ? `30d ${exp}` : 'scoring…'}</span>
-    </div>
-    ${reason ? `<p class="disc-reason">${esc(reason)}</p>` : ''}
-  </a>`;
-}
-
-function discGridHtml(rows, empty, reasonOf = null) {
-  if (!rows.length) return `<p class="disc-empty">${esc(empty)}</p>`;
-  return `<div class="watch-grid stagger">${rows.map((row) => discoverCardHtml(row, reasonOf ? reasonOf(row) : '')).join('')}</div>`;
-}
-
 function scanPanelHtml() {
-  return `<section class="panel" aria-labelledby="scan-title">
-    <div class="panel-head"><h3 id="scan-title">Scan engine</h3><span class="panel-meta" id="scan-state">running on this device</span></div>
-    <div class="panel-body">
-      <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-4)">The engine batches through the universe two tickers at a time, refills its queue as forecasts expire and asks for newly discovered names every couple of minutes. Every forecast carries a seven-second ceiling and every data read twelve, so nothing can hang.</p>
-      <dl class="stat-grid" style="border:1px solid var(--divider);border-radius:var(--radius-md);overflow:hidden;margin-bottom:var(--space-4)">
-        <div class="stat"><dt>Indexed</dt><dd data-scan-indexed>0</dd></div>
-        <div class="stat"><dt>Queued</dt><dd data-scan-queued>0</dd></div>
-        <div class="stat"><dt>In flight</dt><dd data-scan-inflight>0</dd></div>
-        <div class="stat"><dt>Timeouts</dt><dd data-scan-timeouts>0</dd></div>
-        <div class="stat"><dt>Re-indexed</dt><dd data-scan-reindexed>0</dd></div>
-      </dl>
-      <div style="display:flex;flex-wrap:wrap;gap:var(--space-2)">
-        <button class="btn btn-sm" id="scan-pause" type="button">Pause scan</button>
-        <button class="btn btn-sm" id="scan-restart" type="button">Hard restart scan</button>
-      </div>
+  return `<div class="scan-block">
+    <dl class="stat-line">
+      <div><dt>Indexed</dt><dd class="num" data-scan-indexed>0</dd></div>
+      <div><dt>Queued</dt><dd class="num" data-scan-queued>0</dd></div>
+      <div><dt>In flight</dt><dd class="num" data-scan-inflight>0</dd></div>
+      <div><dt>Timeouts</dt><dd class="num" data-scan-timeouts>0</dd></div>
+      <div><dt>Re-indexed</dt><dd class="num" data-scan-reindexed>0</dd></div>
+    </dl>
+    <p class="scan-status"><span class="scan-track"><i data-scan-bar></i></span><span data-scan-text>Scoring…</span></p>
+    <div class="btn-row">
+      <button class="btn btn-sm" id="scan-pause" type="button">Pause scan</button>
+      <button class="btn btn-sm" id="scan-restart" type="button">Hard restart scan</button>
     </div>
-  </section>`;
+  </div>`;
 }
 
 function discoverCacheHtml() {
   const rows = (state.cacheRows || []).slice(0, 6);
-  if (!rows.length) {
-    return `<div class="panel-body"><p class="scan-status" data-note>Nothing indexed on this device yet. Forecasts appear here as the scanner works through the universe.</p></div>`;
-  }
-  return `<div class="pick-list">${rows.map((r) => {
+  if (!rows.length) return '<p class="muted-line">Nothing indexed on this device yet.</p>';
+  return `<div class="plain-list">${rows.map((r) => {
     const a = analysis(r.symbol);
     const s = stock(r.symbol);
-    return `<a class="pick-row" href="#/stock/${esc(r.symbol)}">
-      <span class="psym">${esc(r.symbol)}</span>
-      <span class="pname">${esc(s?.name || r.symbol)}</span>
-      <span class="pscore">${a ? Math.round(a.score) : '—'}</span>
-      <span class="pfc ${a ? pctClass(a.exp21) : 'flat'}">${a ? fmtPct(a.exp21 * 100, 1) : '—'}</span>
-      <span class="pick-when">${esc(timeAgo(new Date(r.savedAt).toISOString()))}</span>
+    return `<a class="plain-row" href="#/stock/${esc(r.symbol)}">
+      <span class="pr-sym">${esc(r.symbol)}</span>
+      <span class="pr-name">${esc(s?.name || r.symbol)}</span>
+      <span class="num">${a ? Math.round(a.score) : '—'}</span>
+      <span class="num ${a ? pctClass(a.exp21) : 'flat'}">${a ? fmtPct(a.exp21 * 100, 1) : '—'}</span>
     </a>`;
-  }).join('')}</div>`;
+  }).join('<hr class="mini-div">')}</div>`;
 }
-
-const DISCOVER_SECTIONS = [
-  ['foryou', 'For you'],
-  ['today', 'Today'],
-  ['ideas', 'Ideas'],
-  ['news', 'News'],
-  ['scanner', 'Scanner'],
-];
 
 function viewDiscover() {
   if (!state.index) return '';
-  const d = state.index;
-  const scored = scoredList().sort((x, y) => y.a.score - x.a.score);
-  const recommended = scored.slice(0, 6);
-  const opportunities = scored
-    .filter(({ s }) => Number.isFinite(s.high52) && s.high52 > 0 && Number.isFinite(s.price))
-    .map((row) => ({ ...row, off: ((row.s.high52 - row.s.price) / row.s.high52) * 100 }))
-    .filter((row) => row.off >= 12 && row.a.exp21 > 0 && row.a.score >= 52 && !/sell/.test(row.a.signal || ''))
-    .sort((x, y) => y.off - x.off)
-    .slice(0, 6);
-  const sectors = new Set([...state.watch].map((sym) => stock(sym)?.sector).filter(Boolean));
-  const forYou = scored.filter(({ s }) => sectors.has(s.sector) && !state.watch.has(s.symbol)).slice(0, 6);
-  const priced = (d.stocks || []).filter((s) => Number.isFinite(s.changePct));
-  const gainers = [...priced].sort((a, b) => b.changePct - a.changePct).slice(0, 4);
-  const losers = [...priced].sort((a, b) => a.changePct - b.changePct).slice(0, 4);
-  const sectorRows = [...(d.sectors || [])].sort((a, b) => (b.changePct || 0) - (a.changePct || 0));
-
-  const section = (title, meta, body) => `
-    <div class="disc-section">
-      <div class="disc-head">
-        <h3>${esc(title)}</h3>
-        ${meta ? `<span class="disc-meta">${esc(meta)}</span>` : ''}
-      </div>
-      ${body}
-    </div>`;
-
-  const forYouBody = forYou.length
-    ? discGridHtml(forYou, '', ({ s }) => `${s.sector ? `${s.sector} · you follow` : 'A fresh idea'}`)
-    : `<div class="disc-hero">
-        <h3>Make this yours</h3>
-        <p>Star a few tickers and Discover fills with ideas from those sectors, screened by the same model that ranks the market.</p>
-        <button class="btn btn-sm" type="button" data-open-search>Search stocks</button>
-      </div>${discGridHtml(recommended.slice(0, 3), 'Rankings appear as the scanner scores names.')}`;
-
-  const todayBody = `<div class="disc-stack">
-    ${section('Leaders', 'biggest gains today', discGridHtml(
-      gainers.map((s) => ({ s, a: analysis(s.symbol) })),
-      'Price data is still loading.',
-    ))}
-    ${section('Laggards', 'biggest falls today', discGridHtml(
-      losers.map((s) => ({ s, a: analysis(s.symbol) })),
-      'Price data is still loading.',
-    ))}
-    ${section('Sectors', 'session order', sectorRows.length ? `<div class="sector-list">${sectorRows.map((row) => `
-      <div class="sector-line">
-        <span class="sector-name">${esc(row.name)}</span>
-        <span class="sector-val ${pctClass(row.changePct)}">${fmtPct(row.changePct)}</span>
-      </div>`).join('')}</div>` : '<p class="disc-empty">Sector data is loading.</p>')}</div>`;
-
-  const ideasBody = `<div class="disc-stack">
-    ${section('Recommended', 'highest model score', discGridHtml(recommended, 'Rankings appear as the scanner scores names.'))}
-    ${section('Opportunities', 'double-digit off the high', discGridHtml(opportunities, 'No qualifying setups right now. The screen needs a double-digit discount and a positive model view.', (row) => `${row.off.toFixed(0)}% below the 52-week high`))}</div>`;
-
-  const newsBody = newsItems().length
-    ? `<div class="news-grid">${newsItems().slice(0, 6).map((i) => newsCardHtml(i)).join('')}</div>`
-    : `<p class="disc-empty">Headlines are loading.</p><div class="skel skel-line" style="width:70%"></div><div class="skel skel-line" style="width:45%"></div>`;
-
-  const scannerBody = `<div class="disc-stack">
-    ${scanPanelHtml()}
-    <section class="panel" aria-labelledby="indexed-title" style="margin-top:var(--space-5)">
-      <div class="panel-head">
-        <h3 id="indexed-title">Just indexed</h3>
-        <a class="panel-head-link" href="#/cached">All cached stocks →</a>
-      </div>
-      <div id="disc-cache">${discoverCacheHtml()}</div>
-    </section></div>`;
-
+  const hasFollow = forYouRows().length > 0;
   return `
   <div class="view">
-    <div class="view-head">
-      <div>
-        <p class="eyebrow">Scanner · discovery · ideas</p>
-        <h1>Discover</h1>
-        <p class="view-sub">What the engine is indexing, what it ranks highest, and what is worth a look from where you already are.</p>
+    <h1>Discover</h1>
+    ${hasFollow ? `${listBlock('foryou', 2, 'For you', 'foryou', '')}<hr class="div" />` : ''}
+    ${listBlock('recommended', 2, 'Recommended', 'recommended', 'Rankings appear as the scanner scores names.')}
+    <hr class="div" />
+    ${listBlock('opportunities', 2, 'Opportunities', 'opportunities', 'No qualifying setups right now.')}
+    <hr class="div" />
+    <section class="blk" id="sect-movers">
+      <div class="blk-head"><h2>Movers</h2></div>
+      <div class="cols-2">
+        ${listBlock('mv-pos', 3, 'Positive', 'gainers', 'No gainers yet.')}
+        ${listBlock('mv-neg', 3, 'Negative', 'losers', 'No decliners yet.')}
       </div>
-      <div class="view-actions">
-        <span class="chip" id="scan-chip" data-tone="amber">${engine.status().running ? 'Engine live' : 'Models ready'}</span>
-        <a class="btn btn-sm" href="#/cached">Cached stocks</a>
-      </div>
-    </div>
-
-    ${sectionNavHtml('discover', DISCOVER_SECTIONS)}
-
-    ${sectionHtml('foryou', { eyebrow: 'Personal', title: 'For you', meta: 'Ideas from the sectors you follow.' }, forYouBody)}
-    ${sectionHtml('today', { eyebrow: 'Session', title: 'Today', meta: 'Leaders, laggards and sector order.' }, todayBody)}
-    ${sectionHtml('ideas', { eyebrow: 'Model output', title: 'Ideas', meta: 'Highest scores and discounted setups.' }, ideasBody)}
-    ${sectionHtml('news', { eyebrow: 'From the wires', title: 'News', actions: '<a class="btn btn-sm" href="#/news">Open news</a>' }, newsBody)}
-    ${sectionHtml('scanner', { eyebrow: 'Engine', title: 'Scanner', meta: 'Live status of the on-device forecasting engine.' }, scannerBody)}
-
-    <div class="disclaimer" style="margin-top:var(--space-5)">
-      Rankings are model output on end-of-day data, not investment advice. A high score means the ensemble favours the setup, not that the price must rise.
-    </div>
+    </section>
+    <hr class="div" />
+    ${marketSectorsBlock()}
+    <hr class="div" />
+    ${newsBlockHtml(6)}
+    <hr class="div" />
+    <section class="blk" id="sect-scanner">
+      <div class="blk-head"><h2>Scanner</h2>${openLink('#/cached', 'Cached stocks')}</div>
+      ${scanPanelHtml()}
+      <h3 class="sub-h">Just indexed</h3>
+      <div id="disc-cache">${discoverCacheHtml()}</div>
+    </section>
   </div>`;
 }
+
+function marketSectorsBlock() {
+  const sectors = state.index.sectors || [];
+  const max = Math.max(...sectors.map((x) => Math.abs(x.changePct || 0)), 0.5);
+  return sectionHtml('sectors', { title: 'Sectors' }, `<div class="sector-bars">${sectors.map((s) => {
+    const w = Math.max(4, (Math.abs(s.changePct || 0) / max) * 100);
+    return `<div class="bar-row"><span class="label">${esc(s.name)}</span><span class="bar-track"><i class="bar-fill" data-dir="${s.changePct >= 0 ? 'up' : 'down'}" data-w="${w}" style="width:${w.toFixed(1)}%"></i></span><span class="val num ${pctClass(s.changePct)}">${fmtPct(s.changePct)}</span></div>`;
+  }).join('')}</div>`);
+}
+
 
 function viewCached() {
   return `
   <div class="view">
     <div class="view-head">
       <div>
-        <p class="eyebrow">This device</p>
         <h1>Cached stocks</h1>
-        <p class="view-sub">Every forecast Finanx has saved in this browser, with its size and expiry.</p>
       </div>
       <div class="view-actions">
         <a class="btn btn-sm" href="#/settings">Settings</a>
@@ -2679,9 +2611,7 @@ function legalView({ eyebrow, title, sub, body }) {
     <a class="back-link" href="#/settings">← Settings</a>
     <div class="view-head">
       <div>
-        <p class="eyebrow">${esc(eyebrow)}</p>
         <h1>${esc(title)}</h1>
-        <p class="view-sub">${esc(sub)}</p>
       </div>
     </div>
     <article class="panel legal">
@@ -2763,6 +2693,16 @@ function chatTraceHtml(msg) {
   </details>`;
 }
 
+function liveThoughtsHtml() {
+  const live = state.chat.live;
+  const done = live ? live.trace : [];
+  const steps = done.map((step) => `<li><span class="ct-label">${esc(step.label)}</span>${step.detail ? `<span class="ct-detail">${esc(step.detail)}</span>` : ''}<span class="ct-ms">${fmtTraceMs(Number(step.ms) || 0)}</span></li>`).join('');
+  const pending = live && live.pending
+    ? `<li class="is-live"><span class="ct-label">${esc(live.pending)}…</span>${live.thought ? `<span class="ct-detail">${esc(live.thought.replace(/\s+/g, ' ').trim().slice(-260))}</span>` : ''}</li>`
+    : '';
+  return `<div class="chat-thoughts is-live"><ol class="ct-list">${steps}${pending}</ol>${live && live.pending ? '' : '<span class="chat-typing"><i></i><i></i><i></i></span>'}</div>`;
+}
+
 const knownTicker = (symbol) => Boolean(stock(symbol));
 
 function chatMessageHtml(msg, index) {
@@ -2791,18 +2731,10 @@ function chatMessageHtml(msg, index) {
 
 function chatLogHtml(session) {
   if (!session || !session.messages.length) {
-    return `${chatIntroHtml()}<div class="chat-empty">
-      <h3>Ask about the market</h3>
-      <p>Ask about a stock, the market, or an app setting. Every ticker it names links to its page.</p>
-      <div class="chat-suggest">${[
-        'What is driving the market today?',
-        'Which names does the model rank highest?',
-        'Compare NVDA and AMD on the forecast.',
-        'Switch to light mode',
-      ].map((q) => `<button class="chip chip-btn" type="button" data-chat-suggest="${esc(q)}">${esc(q)}</button>`).join('')}</div>
+    return `${chatIntroHtml()}<div class="chat-empty"><h3>Ask about the market</h3>
     </div>`;
   }
-  return chatIntroHtml() + session.messages.map(chatMessageHtml).join('') + (state.chat.busy ? `<div class="chat-msg is-ai"><div class="chat-avatar" aria-hidden="true">F</div><div class="chat-bubble"><span class="chat-typing"><i></i><i></i><i></i></span></div></div>` : '');
+  return chatIntroHtml() + session.messages.map(chatMessageHtml).join('') + (state.chat.busy ? `<div class="chat-msg is-ai"><div class="chat-avatar" aria-hidden="true">F</div><div class="chat-bubble"><div id="chat-live">${liveThoughtsHtml()}</div></div></div>` : '');
 }
 
 function sessionListHtml(sessions) {
@@ -2860,11 +2792,7 @@ function viewAssistant() {
 }
 
 function chatIntroHtml() {
-  return `<div class="chat-intro">
-    <p class="eyebrow">Finanx Assistant</p>
-    <h1>Assistant</h1>
-    <p class="chat-intro-sub">${hasAssistant() ? `Answers come from ${esc(providerName())} ${esc(activeModel())}, reading only the data you have shared in Settings. Tickers it names link to their pages.` : 'Model answers are off, so replies come from cached data and on-device analysis. You can connect a provider in Settings.'}</p>
-  </div>`;
+  return `<div class="chat-intro"><h1>Assistant</h1></div>`;
 }
 
 function chatSystemPrompt(cachedRows = []) {
@@ -2998,11 +2926,21 @@ async function requestReply(session) {
   renderChatPanels();
 
   const trace = [];
+  state.chat.live = { trace, pending: '', thought: '' };
+  const showLive = () => {
+    const box = document.querySelector('#chat-live');
+    if (box) box.innerHTML = liveThoughtsHtml();
+    scrollChat();
+  };
   const timed = async (label, detail, fn) => {
     const started = performance.now();
+    state.chat.live.pending = label;
+    showLive();
     const value = await fn();
     const ms = performance.now() - started;
     trace.push({ label, detail: typeof detail === 'function' ? detail(value) : detail, ms });
+    state.chat.live.pending = '';
+    showLive();
     return value;
   };
 
@@ -3046,8 +2984,14 @@ async function requestReply(session) {
         index = session.messages.length - 1;
         renderChatPanels();
       };
+      const onThought = (chunk) => {
+        state.chat.live.thought = (state.chat.live.thought + chunk).slice(-1600);
+        state.chat.live.pending = 'Reasoning';
+        if (index < 0) showLive();
+      };
       const onDelta = (chunk) => {
         buffer += chunk;
+        state.chat.live.pending = '';
         mount();
         if (!frame) frame = requestAnimationFrame(paint);
       };
@@ -3059,11 +3003,15 @@ async function requestReply(session) {
       const started = performance.now();
       const reply = await askZai({
         messages: [{ role: 'system', content: context }, ...history],
-        thinking: 'off',
+        thinking: providerDef().native === 'anthropic' || prefs.provider !== 'zai' ? 'off' : 'auto',
         onDelta,
+        onThought,
         onReset,
       });
       const ms = performance.now() - started;
+      if (state.chat.live?.thought) {
+        trace.push({ label: 'Reasoning', detail: state.chat.live.thought.replace(/\s+/g, ' ').trim().slice(-220), ms });
+      }
       trace.push({
         label: `Asked ${providerName()} ${activeModel()}`,
         detail: `${history.length} messages streamed`,
@@ -3088,6 +3036,7 @@ async function requestReply(session) {
     });
   } finally {
     state.chat.busy = false;
+    state.chat.live = null;
     touchSession(session);
     renderChatPanels();
   }

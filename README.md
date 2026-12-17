@@ -8,7 +8,7 @@ Research tool only. Not investment advice.
 
 ## What you get
 
-- **Markets**: daily brief, news, today's market, recommendations and movers, with a jump menu.
+- **Home**: welcome, suggested actions, an hourly AI daily brief, recent pages, news, positive and negative forecasts and movers, and today's market. Lists show 6 with an Open page of up to 30.
 - **Discover**: scan controls, newly indexed names, recommended and opportunistic setups, news.
 - **Stock pages**: price chart, 90-day projection with an 80% cone, per-horizon moves, drivers, a held-out backtest, stats and peers.
 - **Assistant**: chat with saved conversations. Use the built-in Z.AI model or your own OpenAI, Anthropic, Gemini, OpenRouter, Groq, Mistral, DeepSeek or custom key.
@@ -107,3 +107,7 @@ docs/wiki/                                full documentation
 - Forecasts are probabilistic and the models see price and volume only, plus light valuation inputs. No news, earnings timing or macro data.
 - Backtests are short and indicative, not proof of an edge.
 - The built-in Z.AI key lives in the public `assets/js/config.js`. Use your own key in Settings, or replace it in your fork.
+
+## Portfolio and suggestions
+
+Mark a stock as bought or sold from any card or from Watchlist (shares, price and date are optional; blank means now). Suggested actions combine your position, the forecast path, confidence and a headline-tone nudge to propose buy, buy more, hold or partial sells. Holdings stay on your device. Forecasts are cached for 3 hours and survive closing the tab; the daily brief is rewritten by the assistant every hour.

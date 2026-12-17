@@ -1,17 +1,19 @@
 /* Finanx service worker — offline shell, fresh data when online. */
 
-const VERSION = 'finanx-v17';
+const VERSION = 'finanx-v18';
 const SHELL = [
   './',
   './index.html',
   './manifest.webmanifest',
   './assets/css/style.css',
+  './assets/css/neo.css',
   './assets/js/app.js',
   './assets/js/cache.js',
   './assets/js/patch.js',
   './assets/js/api.js',
   './assets/js/charts.js',
   './assets/js/chat.js',
+  './assets/js/portfolio.js',
   './assets/js/config.js',
   './assets/js/engine.js',
   './assets/js/legal.js',

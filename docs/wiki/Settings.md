@@ -1,6 +1,6 @@
 # Settings
 
-Sections with a jump menu: Appearance, Assistant, Cached forecasts, Offline, About.
+Sections: Appearance, Assistant, Cached forecasts, Offline, About.
 
 ## Appearance
 Dark or light theme. Follows the system until you choose.

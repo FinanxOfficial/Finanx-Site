@@ -167,6 +167,10 @@ export async function analyzeSymbol(symbol, fundamentals, prior = null, options 
  * Warm the in-memory map from the on-device store so opening the site shows
  * yesterday's forecasts instantly, before any network or model work happens.
  */
+let hydrated = [];
+/** Forecast rows restored from disk by the last hydrate, with their save times. */
+export function hydratedRows() { return hydrated; }
+
 export async function hydrateAnalyses(limit = 400) {
   let rows = [];
   try {
@@ -180,6 +184,7 @@ export async function hydrateAnalyses(limit = 400) {
   for (const row of usable) {
     if (!analysisCache.has(row.symbol)) analysisCache.set(row.symbol, row.result);
   }
+  hydrated = usable;
   return usable.length;
 }
 
