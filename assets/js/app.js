@@ -747,6 +747,14 @@ function cardListHtml(rows, empty, reasonOf = null) {
   return `<div class="card-list">${rows.map((row) => stockCardHtml(row.s || row, { reason: reasonOf ? reasonOf(row) : '' })).join('<hr class="mini-div">')}</div>`;
 }
 
+function cardGridHtml(rows, empty, reasonOf = null) {
+  if (!rows.length) return `<p class="muted-line">${esc(empty)}</p>`;
+  return `<div class="card-grid">${rows.map((row) => {
+    const s = row.s || row;
+    return stockCardHtml(s, { reason: reasonOf ? reasonOf(row) : (s.sector || '') });
+  }).join('')}</div>`;
+}
+
 /* ------------------------------------------------------------------ */
 /* Ranked lists shared by Home, Discover and the list pages            */
 /* ------------------------------------------------------------------ */
@@ -792,12 +800,13 @@ const LISTS = {
   foryou: { title: 'For you', rows: forYouRows, reason: ({ s }) => (s.sector ? `${s.sector}` : '') },
 };
 
-function listBlock(id, level, title, kind, empty) {
+function listBlock(id, level, title, kind, empty, layout = 'list') {
   const def = LISTS[kind];
   const rows = def.rows();
   const shown = rows.slice(0, LIST_LIMIT);
   const action = rows.length > LIST_LIMIT ? openLink(`#/list/${kind}`, `Open ${Math.min(rows.length, PAGE_LIMIT)}`) : '';
-  return sectionHtml(id, { title, level, actions: action }, cardListHtml(shown, empty, def.reason));
+  const body = layout === 'grid' ? cardGridHtml(shown, empty, def.reason) : cardListHtml(shown, empty, def.reason);
+  return sectionHtml(id, { title, level, actions: action }, body);
 }
 
 function viewList() {
@@ -931,11 +940,11 @@ function newsRowHtml(item) {
   </a>`;
 }
 
-function newsBlockHtml(limit = 5) {
+function newsBlockHtml(limit = 6) {
   const items = newsItems().slice(0, limit);
   return sectionHtml('news', { title: 'News', actions: openLink('#/news', 'Open news') },
     items.length
-      ? `<div class="news-list">${items.map(newsRowHtml).join('<hr class="mini-div">')}</div>`
+      ? `<div class="news-grid news-grid-feed">${items.map((item) => newsCardHtml(item)).join('')}</div>`
       : '<p class="muted-line">Loading headlines…</p>');
 }
 
@@ -976,28 +985,59 @@ function marketBlockHtml() {
     </div>`);
 }
 
+function pulseHtml() {
+  const d = state.index;
+  if (!d) return '';
+  const breadth = d.breadth || {};
+  const adv = breadth.advancers || 0;
+  const dec = breadth.decliners || 0;
+  const share = Math.round((adv / (adv + dec || 1)) * 100);
+  const items = (d.indices || []).slice(0, 4);
+  return `<section class="pulse" aria-label="Market pulse">
+    <div class="pulse-grid">
+      ${items.map((i) => {
+        const up = (i.changePct || 0) >= 0;
+        return `<div class="pulse-item">
+          <span class="pi-name">${esc(i.name)}</span>
+          <span class="pi-fig"><span class="num pi-px">${fmtIndex(i.price)}</span>${deltaEl(i.changePct)}</span>
+          <span class="pi-spark">${sparkline(i.spark, { width: 140, height: 30, color: up ? 'var(--up)' : 'var(--down)' })}</span>
+        </div>`;
+      }).join('')}
+      <div class="pulse-breadth">
+        <div class="pb-top"><span class="pi-name">Breadth</span><span class="num pb-count">${adv} up · ${dec} down</span></div>
+        <div class="pb-meter" role="img" aria-label="${share}% of stocks advancing"><i style="width:${share}%"></i></div>
+        <div class="pb-foot"><span>${share}% advancing</span><span>${Math.round(breadth.above50dma || 0)}% above 50d</span></div>
+      </div>
+    </div>
+  </section>`;
+}
+
 function viewMarkets() {
   if (!state.index) return '';
   return `
   <div class="view home">
     <h1>Welcome back!</h1>
+    ${pulseHtml()}
 
     <div class="home-top">
       <section class="blk home-actions" id="sect-actions">
         <div class="blk-head"><h3>Suggested actions</h3></div>
         <div id="suggest-body">${suggestionsHtml()}</div>
       </section>
-      <section class="blk home-brief" id="sect-brief">
-        <div class="blk-head"><h3>Daily brief</h3></div>
-        <div class="brief-text" id="brief-text">${renderMarkdown(briefingText(), knownTicker)}</div>
-      </section>
+      <div class="home-left">
+        <section class="blk home-brief" id="sect-brief">
+          <div class="blk-head"><h3>Daily brief</h3></div>
+          <div class="brief-text" id="brief-text">${renderMarkdown(briefingText(), knownTicker)}</div>
+        </section>
+        ${marketSectorsBlock(3)}
+      </div>
     </div>
 
     <hr class="div" />
     ${sectionHtml('quick', { title: 'Quick actions', level: 3 }, recentsHtml())}
 
     <hr class="div" />
-    ${newsBlockHtml(5)}
+    ${newsBlockHtml(6)}
 
     <hr class="div" />
     <section class="blk" id="sect-forecasts">
@@ -1017,9 +1057,6 @@ function viewMarkets() {
       </div>
     </section>
 
-    <hr class="div" />
-    ${marketBlockHtml()}
-
     <p class="fine-print">Finanx is a research tool. Forecasts are statistical estimates, not investment advice.</p>
   </div>`;
 }
@@ -1038,10 +1075,30 @@ function refreshMarketLists() {
 /* Views — Watchlist                                                   */
 /* ------------------------------------------------------------------ */
 
+function portfolioStripHtml() {
+  const open = openPositions().filter((p) => stock(p.symbol));
+  const valued = open.filter((p) => p.known && p.shares > 0 && Number.isFinite(stock(p.symbol)?.price));
+  const value = valued.reduce((sum, p) => sum + p.shares * stock(p.symbol).price, 0);
+  const day = valued.reduce((sum, p) => sum + p.shares * stock(p.symbol).price * ((stock(p.symbol).changePct || 0) / 100), 0);
+  const dayPct = value - day > 0 ? (day / (value - day)) * 100 : null;
+  const stat = (label, val, sub, tone = '') => `<div class="pf-stat">
+    <span class="pf-label">${label}</span>
+    <span class="pf-val num ${tone}">${val}</span>
+    <span class="pf-sub">${sub}</span>
+  </div>`;
+  return `<section class="pf-strip" aria-label="Portfolio summary">
+    ${stat('Open positions', String(open.length), open.length ? `${valued.length} with share counts` : 'None recorded yet')}
+    ${stat('Market value', value ? `$${fmtCompact(value)}` : '—', valued.length ? 'Across recorded positions' : 'Add shares to track value')}
+    ${stat('Today', day ? `${day > 0 ? '+' : '−'}$${fmtCompact(Math.abs(day))}` : '—', dayPct === null ? 'No day change yet' : `${fmtPct(dayPct, 2)} today`, day > 0 ? 'up' : day < 0 ? 'down' : '')}
+    ${stat('Watching', String(state.watch.size), 'Tickers on your list')}
+  </section>`;
+}
+
 function viewWatchlist() {
   return `
   <div class="view">
     <h1>Watchlist</h1>
+    ${portfolioStripHtml()}
     <section class="blk" id="sect-wl-actions">
       <div class="blk-head"><h3>Suggested actions</h3></div>
       <div id="wl-suggest">${suggestionsHtml()}</div>
@@ -1087,7 +1144,10 @@ function holdingsHtml() {
 
 function watchContent(symbols) {
   if (!symbols.length) return '<p class="muted-line">Nothing watched yet. Star a ticker from any stock page.</p>';
-  return `<div class="card-list">${symbols.map((sym) => stockCardHtml(stock(sym))).join('<hr class="mini-div">')}</div>`;
+  return `<div class="card-grid">${symbols.map((sym) => {
+    const s = stock(sym);
+    return stockCardHtml(s, { reason: s?.sector || '' });
+  }).join('')}</div>`;
 }
 
 function refreshWatchlist() {
@@ -2518,10 +2578,10 @@ function viewDiscover() {
   return `
   <div class="view">
     <h1>Discover</h1>
-    ${hasFollow ? `${listBlock('foryou', 2, 'For you', 'foryou', '')}<hr class="div" />` : ''}
-    ${listBlock('recommended', 2, 'Recommended', 'recommended', 'Rankings appear as the scanner scores names.')}
+    ${hasFollow ? `${listBlock('foryou', 2, 'For you', 'foryou', '', 'grid')}<hr class="div" />` : ''}
+    ${listBlock('recommended', 2, 'Recommended', 'recommended', 'Rankings appear as the scanner scores names.', 'grid')}
     <hr class="div" />
-    ${listBlock('opportunities', 2, 'Opportunities', 'opportunities', 'No qualifying setups right now.')}
+    ${listBlock('opportunities', 2, 'Opportunities', 'opportunities', 'No qualifying setups right now.', 'grid')}
     <hr class="div" />
     <section class="blk" id="sect-movers">
       <div class="blk-head"><h2>Movers</h2></div>
@@ -2544,10 +2604,10 @@ function viewDiscover() {
   </div>`;
 }
 
-function marketSectorsBlock() {
+function marketSectorsBlock(level = 2) {
   const sectors = state.index.sectors || [];
   const max = Math.max(...sectors.map((x) => Math.abs(x.changePct || 0)), 0.5);
-  return sectionHtml('sectors', { title: 'Sectors' }, `<div class="sector-bars">${sectors.map((s) => {
+  return sectionHtml('sectors', { title: 'Sectors', level }, `<div class="sector-bars">${sectors.map((s) => {
     const w = Math.max(4, (Math.abs(s.changePct || 0) / max) * 100);
     return `<div class="bar-row"><span class="label">${esc(s.name)}</span><span class="bar-track"><i class="bar-fill" data-dir="${s.changePct >= 0 ? 'up' : 'down'}" data-w="${w}" style="width:${w.toFixed(1)}%"></i></span><span class="val num ${pctClass(s.changePct)}">${fmtPct(s.changePct)}</span></div>`;
   }).join('')}</div>`);
