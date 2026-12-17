@@ -736,8 +736,7 @@ function stockCardHtml(s, { reason = '' } = {}) {
         </div>
       </div>
       ${predictionChart(s, a)}
-      <div class="sc-foot">${stats}</div>
-      ${reason ? `<div class="sc-reason">${esc(reason)}</div>` : ''}
+      <div class="sc-foot">${stats}${reason ? `<span class="sc-sector">${esc(reason)}</span>` : ''}</div>
     </a>
     ${holdButton(s.symbol)}
   </article>`;
@@ -1249,7 +1248,7 @@ function viewStock() {
       </div>
       <div class="chart-wrap" id="stock-chart" style="min-height:310px"></div>
       <div class="chart-legend">
-        <span style="color:#e9ebee"><i class="legend-dash" style="background:currentColor"></i> Close</span>
+        <span style="color:var(--text)"><i class="legend-dash" style="background:currentColor"></i> Close</span>
         <span style="color:var(--blue)"><i class="legend-dash" style="background:currentColor"></i> SMA 50</span>
         <span style="color:var(--violet)"><i class="legend-dash" style="background:currentColor"></i> SMA 200</span>
         <span style="color:var(--text-faint)">Volume bars</span>
@@ -2730,11 +2729,19 @@ function chatMessageHtml(msg, index) {
 }
 
 function chatLogHtml(session) {
+  const starters = [
+    'What is driving the market today?',
+    'Compare NVDA and AMD',
+    'Which sectors are lagging?',
+  ];
   if (!session || !session.messages.length) {
-    return `${chatIntroHtml()}<div class="chat-empty"><h3>Ask about the market</h3>
+    return `<div class="chat-empty">
+      <h3>Ask about the market</h3>
+      <p>Ask about forecasts, a sector or a specific ticker. Answers use only the data you have chosen to share.</p>
+      <div class="chat-suggest">${starters.map((t) => `<button class="chip-btn" type="button" data-chat-suggest="${esc(t)}">${esc(t)}</button>`).join('')}</div>
     </div>`;
   }
-  return chatIntroHtml() + session.messages.map(chatMessageHtml).join('') + (state.chat.busy ? `<div class="chat-msg is-ai"><div class="chat-avatar" aria-hidden="true">F</div><div class="chat-bubble"><div id="chat-live">${liveThoughtsHtml()}</div></div></div>` : '');
+  return session.messages.map(chatMessageHtml).join('') + (state.chat.busy ? `<div class="chat-msg is-ai"><div class="chat-avatar" aria-hidden="true">F</div><div class="chat-bubble"><div id="chat-live">${liveThoughtsHtml()}</div></div></div>` : '');
 }
 
 function sessionListHtml(sessions) {
@@ -2789,10 +2796,6 @@ function viewAssistant() {
       </section>
     </div>
   </div>`;
-}
-
-function chatIntroHtml() {
-  return `<div class="chat-intro"><h1>Assistant</h1></div>`;
 }
 
 function chatSystemPrompt(cachedRows = []) {

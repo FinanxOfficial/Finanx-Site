@@ -297,9 +297,10 @@ a.url-link { white-space: nowrap; display: inline-block; max-width: 100%; overfl
   --divider: rgba(255,255,255,0.16); --border: rgba(255,255,255,0.22);
   --faint: rgba(255,255,255,0.16); --faint-2: rgba(255,255,255,0.08);
   --neo-out: none; --neo-out-sm: none; --neo-in: none;
-  --radius-sm: 0; --radius-md: 0; --radius-lg: 0; --radius-xl: 0; --radius-full: 0;
-  --primary: #ff4b2b; --primary-hover: #ff6a4f; --on-primary: #ffffff;
-  --up: #2fbf8a; --down: #ff5a5f;
+  --radius-sm: 3px; --radius-md: 5px; --radius-lg: 7px; --radius-xl: 9px; --radius-full: 999px;
+  --primary: #e8b54b; --primary-hover: #f3c86b; --on-primary: #191307;
+  --primary-dim: #b4862d; --primary-soft: rgba(232, 181, 75, 0.12); --primary-line: rgba(232, 181, 75, 0.34);
+  --up: #37c795; --down: #ff6a7d;
   --topbar-bg: rgba(15,15,16,0.94); --tabbar-bg: rgba(15,15,16,0.98);
 }
 html[data-theme='light'] {
@@ -307,11 +308,11 @@ html[data-theme='light'] {
   --text: #111111; --text-muted: #4a4a48; --text-faint: #75756f;
   --divider: rgba(0,0,0,0.85); --border: rgba(0,0,0,0.2);
   --faint: rgba(0,0,0,0.85); --faint-2: rgba(0,0,0,0.12);
-  --primary: #e5321a; --primary-hover: #c22712; --on-primary: #ffffff;
-  --up: #0b7a55; --down: #c8202b;
+  --primary: #8c6209; --primary-hover: #6f4e05; --on-primary: #fff9ec;
+  --primary-dim: #b08324; --primary-soft: rgba(140, 98, 9, 0.08); --primary-line: rgba(140, 98, 9, 0.3);
+  --up: #0b7a55; --down: #c0203a;
   --topbar-bg: rgba(255,255,255,0.95); --tabbar-bg: rgba(255,255,255,0.98); --row-hover: rgba(0,0,0,0.04);
 }
-* { border-radius: 0 !important; }
 .pulse-dot, .scan-track, .scan-track i, .switch, .switch::before, .switch::after, .bar-track, .bar-fill, .live-pill .pulse-dot { border-radius: 99px !important; }
 html, body { font-family: var(--font-body); }
 h1 { font-size: clamp(2rem, 1.5rem + 2.4vw, 3.25rem); font-weight: 700; letter-spacing: -0.035em; line-height: 1; margin-bottom: var(--space-8); }
@@ -378,3 +379,193 @@ hr.mini-div { width: 100%; margin: var(--space-4) 0; background: var(--faint-2);
 .chat-list { border-right: 1px solid var(--faint-2); }
 .ticker-link, a.ticker-link { color: var(--text); text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
 a.md-link { color: var(--text); }
+
+/* ==========================================================================
+   Refinement — softened Swiss. The grid stays strict; corners soften to 3–8px,
+   the signal colour is a professional gold, and card rhythm tightens.
+   ========================================================================== */
+
+/* Headings: strong hierarchy without the oversized display type. */
+h1 { font-size: clamp(1.75rem, 1.35rem + 1.5vw, 2.5rem); letter-spacing: -0.03em; line-height: 1.05; margin-bottom: var(--space-6); }
+.view-head h1, .stock-id h1 { font-size: clamp(1.5rem, 1.2rem + 1.1vw, 2rem); }
+h2 { letter-spacing: -0.018em; }
+
+/* Slight radii on every control and boxed surface. */
+.btn, .qa, .sg-rec, .chip-btn, .icon-btn, .search-trigger, .seg, .segmented,
+.sect-link, .sect-nav-in, .search-dialog, .sheet, .toast, .chat-list, .chat-main,
+.disc-hero, .brief-call, .sector-list, .filter-bar, .stat-grid, .article-figure,
+.article-source, .news-card, .method-card, .table-wrap, .panel {
+  border-radius: var(--radius-lg);
+}
+.btn, .qa, .sg-rec, .chip-btn, .icon-btn, .search-trigger, .sect-link,
+.seg, .segmented, .seg button, .segmented button { border-radius: var(--radius-sm); }
+.panel-head, .panel-foot { border-radius: 0; }
+.news-media { border-radius: 0; }
+.news-card { overflow: hidden; }
+
+/* Controls: hairline borders, gold hover instead of full inversion. */
+.btn, .chip-btn, .qa, .sg-rec {
+  border: 1px solid var(--border); background: transparent; color: var(--text);
+}
+.btn:hover, .qa:hover, .sg-rec:hover, .chip-btn:hover {
+  border-color: var(--primary); color: var(--primary); background: var(--primary-soft);
+}
+.qa-quiet { border-color: var(--border); color: var(--text-muted); }
+.qa-quiet:hover { color: var(--primary); }
+.btn-primary { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+.btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); color: var(--on-primary); }
+.sg-rec { font-weight: 600; }
+.icon-btn:hover, .search-trigger:hover { border-color: var(--primary); color: var(--primary); background: var(--primary-soft); }
+
+/* Segmented controls read as one quiet group. */
+.seg, .segmented { border: 1px solid var(--border); background: transparent; }
+.seg button, .segmented button { color: var(--text-muted); }
+.seg button:hover, .segmented button:hover { color: var(--text); }
+.seg button[aria-pressed='true'], .segmented button[aria-pressed='true'] {
+  background: var(--primary-soft); color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary-line);
+}
+
+/* Inputs keep the ruled Swiss underline, softened. */
+.input, input, textarea, select, .select { border-bottom-color: var(--border-strong) !important; }
+.input:focus, input:focus, textarea:focus, select:focus, .select:focus { border-bottom-color: var(--primary) !important; }
+
+/* List cards: compact, aligned, sector inline. */
+.stock-card { transition: color var(--transition); }
+.sc-main { padding-block: 2px; }
+.sc-top { align-items: start; }
+.sc-sym { font-size: 1.375rem; font-weight: 700; letter-spacing: -0.03em; }
+.sc-name { font-size: 0.75rem; margin-top: 1px; }
+.sc-price { font-size: 1.0625rem; }
+.pc { height: 58px; margin-top: 8px; }
+.sc-foot {
+  margin-top: 8px; gap: 4px 16px; font-size: 0.72rem;
+  flex-wrap: nowrap; min-width: 0;
+}
+.sc-foot > span { min-width: 0; }
+.sc-sector {
+  margin-left: auto; padding-left: var(--space-3); flex: none;
+  color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  max-width: 34%;
+}
+.stock-card:hover .sc-sym, .stock-card:focus-within .sc-sym { color: var(--primary); }
+.stock-card .sc-sym { transition: color var(--transition); }
+.hold-btn { top: 0; right: 0; border-radius: var(--radius-full); }
+hr.mini-div { margin: 0; }
+.card-list .stock-card:first-child .sc-main { padding-top: 0; }
+
+/* Home: tighter top grid, suggestions hold their column. */
+.home-top { gap: var(--space-6) var(--space-10); align-items: start; }
+.home-actions .muted-line, .home-brief .muted-line { margin: 0; }
+.brief-text { font-size: 0.95rem; line-height: 1.7; }
+.suggest-list { gap: var(--space-3); }
+.suggest + .suggest { padding-top: var(--space-3); }
+
+/* Boxed forms line up on one baseline. */
+.add-form { align-items: end; gap: var(--space-2); }
+.add-form .input, .sheet .input, .field .input, .field .select {
+  height: 38px; padding: 0 10px; border: 1px solid var(--border) !important;
+  border-bottom: 1px solid var(--border) !important; border-radius: var(--radius-sm);
+  background: var(--surface-offset) !important; font-size: var(--text-xs);
+}
+.add-form .input:focus, .sheet .input:focus, .field .input:focus,
+.field .select:focus {
+  border-color: var(--primary) !important; outline: 0 !important;
+  box-shadow: 0 0 0 3px var(--primary-soft) !important;
+}
+/* Search dialog: one boxed bar holding icon, field and close. */
+.search-field {
+  margin: var(--space-3); padding: 0 var(--space-3); height: 48px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface-offset);
+  transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+}
+.search-field:focus-within {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+.search-field input { font-size: var(--text-sm); }
+.sheet .field { gap: var(--space-2); }
+.sheet .field > span { font-size: var(--text-xs); letter-spacing: 0.01em; }
+.add-form .seg { height: 38px; align-items: center; }
+.add-form .seg button { height: 30px; padding: 0 12px; }
+.add-form .btn { height: 38px; padding: 0 22px; }
+
+/* Switch: the ruled input style must not touch it. */
+.switch {
+  width: 38px !important; height: 22px !important; padding: 0 !important;
+  border: 1px solid var(--border) !important; border-radius: 999px !important;
+  background: var(--surface-offset) !important; box-shadow: none !important;
+  appearance: none; -webkit-appearance: none; flex: none;
+}
+.switch::after { top: 2px; left: 2px; width: 16px; height: 16px; background: var(--text-faint); }
+.switch:checked { background: var(--primary) !important; border-color: var(--primary) !important; }
+.switch:checked::after { transform: translateX(16px); background: var(--on-primary); }
+
+/* Chat: the conversation rail is a real surface, never transparent. */
+.chat-list {
+  background: var(--surface-offset);
+  border: 1px solid var(--divider); border-right: 1px solid var(--divider);
+}
+.chat-session.is-active { background: var(--primary-soft); box-shadow: inset 2px 0 0 var(--primary); }
+.chat-empty h3 {
+  font-size: var(--text-xl); font-weight: 600; letter-spacing: -0.02em;
+  text-transform: none; color: var(--text); font-family: var(--font-display);
+}
+.chat-empty p { color: var(--text-muted); }
+.chat-form { border-radius: 20px; }
+
+/* Section spacing */
+.sect { margin-bottom: var(--space-8); }
+.sect > .section-head { margin-bottom: var(--space-3); }
+.blk { padding-block: var(--space-5); }
+
+/* Motion: gentle, consistent, and motion-safe. */
+.panel, .news-card, .method-card, .watch-card, .icon-btn, .qa, .btn, .sect-link,
+.stock-card, .chat-session, .filter-bar {
+  transition: border-color var(--transition), background var(--transition),
+    color var(--transition), box-shadow var(--transition), transform var(--transition);
+}
+.stock-card .sc-sym, .stock-card .pc, .stock-card .sc-foot { transition: opacity var(--transition); }
+.rail-link { transition: color var(--transition), background var(--transition), box-shadow var(--transition); }
+@media (hover: hover) {
+  .qa:hover, .btn:hover, .icon-btn:hover { transform: translateY(-1px); }
+  .qa:active, .btn:active, .icon-btn:active { transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .qa:hover, .btn:hover, .icon-btn:hover, .qa:active, .btn:active, .icon-btn:active { transform: none; }
+}
+
+@media (max-width: 720px) {
+  h1 { font-size: clamp(1.5rem, 6vw, 2rem); }
+  .sc-sym { font-size: 1.2rem; }
+  .pc { height: 52px; }
+  .sc-sector { max-width: 40%; font-size: 0.68rem; }
+  .add-form { grid-template-columns: 1fr 1fr; }
+  .add-form .btn { width: 100%; justify-self: stretch; }
+}
+
+/* Active rail marker: a clean rounded bar, not a curved inset shadow. */
+.rail-link[aria-current='page'] { box-shadow: none !important; }
+.rail-link[aria-current='page']::before {
+  content: ''; position: absolute; left: 0; top: 50%; translate: 0 -50%;
+  width: 2px; height: 18px; background: var(--primary); border-radius: 2px;
+}
+
+/* Card lists keep a visible hairline between entries. */
+hr.mini-div { margin: var(--space-4) 0; }
+
+/* Empty assistant conversation sits in the optical centre of the log. */
+.chat-log:has(.chat-empty) { justify-content: center; }
+
+/* Compact horizon tiles and legend alignment inside the flat detail sheets. */
+.horizon { padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface-offset); }
+.horizon .v { font-size: 0.95rem; }
+.horizon .r { font-size: 0.6rem; }
+.chart-legend { padding-top: var(--space-2); }
+
+/* Assistant empty state: purposeful, not a lonely heading. */
+.chat-empty h3 { margin-bottom: var(--space-2); }
+.chat-empty p { font-size: var(--text-sm); line-height: 1.6; margin: 0 auto; max-width: 46ch; }
+.chat-suggest { margin-top: var(--space-5); gap: var(--space-2); }
+.chat-suggest .chip-btn { color: var(--text-muted); }
+.chat-suggest .chip-btn:hover { color: var(--primary); border-color: var(--primary-line); background: var(--primary-soft); }
