@@ -1020,17 +1020,15 @@ function viewMarkets() {
     ${pulseHtml()}
 
     <div class="home-top">
+      <section class="blk home-brief" id="sect-brief">
+        <div class="blk-head"><h3>Daily brief</h3></div>
+        <div class="brief-text" id="brief-text">${renderMarkdown(briefingText(), knownTicker)}</div>
+      </section>
       <section class="blk home-actions" id="sect-actions">
         <div class="blk-head"><h3>Suggested actions</h3></div>
         <div id="suggest-body">${suggestionsHtml()}</div>
       </section>
-      <div class="home-left">
-        <section class="blk home-brief" id="sect-brief">
-          <div class="blk-head"><h3>Daily brief</h3></div>
-          <div class="brief-text" id="brief-text">${renderMarkdown(briefingText(), knownTicker)}</div>
-        </section>
-        ${marketSectorsBlock(3)}
-      </div>
+      <div class="home-sectors">${marketSectorsBlock(3)}</div>
     </div>
 
     <hr class="div" />

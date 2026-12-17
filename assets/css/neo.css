@@ -665,3 +665,97 @@ hr.mini-div { margin: var(--space-4) 0; }
   .pf-val { font-size: 1.25rem; }
   .pulse-item, .pulse-breadth, .pf-stat { padding: var(--space-3); }
 }
+
+/* ==========================================================================
+   Flat surfaces — content sits directly on the page. No boxed cards, no
+   borders, no fills; space and hairline rules carry the structure.
+   ========================================================================== */
+
+.panel, .panel-body, .panel-foot,
+.news-card, .news-grid-feed .news-card,
+.watch-card, .method-card, .article-source, .brief-call, .disc-hero,
+.disclaimer, .horizon, .filter-bar, .sector-list, .sector-line,
+.stat, .table-wrap, .card-grid .stock-card {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+.news-grid-feed .news-card:hover, .card-grid .stock-card:hover, .watch-card:hover {
+  background: transparent !important;
+  border: 0 !important;
+}
+.news-card:hover { transform: none !important; }
+.card-grid .stock-card { padding: 0 !important; }
+.card-grid .hold-btn { top: 0; right: 0; }
+.method-card { padding: 0 !important; }
+.article-figure { border: 0 !important; border-radius: 0 !important; }
+.article-source { padding: var(--space-4) 0 !important; }
+.disclaimer, .brief-call, .disc-hero, .filter-bar { padding-inline: 0 !important; }
+.sector-list { border: 0 !important; }
+
+/* Flat segmented controls: text with a gold underline, never a boxed pair. */
+.seg, .segmented {
+  border: 0 !important; background: transparent !important; box-shadow: none !important;
+  border-radius: 0 !important; padding: 0 !important; gap: var(--space-5) !important;
+}
+.seg button, .segmented button {
+  border: 0 !important; border-radius: 0 !important; background: transparent !important;
+  box-shadow: none !important; color: var(--text-faint); padding: 2px 0 7px !important;
+  font-weight: 600 !important; transition: color var(--transition), box-shadow var(--transition);
+}
+.seg button:hover, .segmented button:hover { color: var(--text); }
+.seg button[aria-pressed='true'], .segmented button[aria-pressed='true'] {
+  background: transparent !important; color: var(--text) !important;
+  box-shadow: inset 0 -2px 0 var(--primary) !important;
+}
+.add-form .seg { height: auto; align-items: flex-end; }
+.add-form .seg button { height: auto; padding: 2px 0 7px !important; }
+
+/* Chat: a flat split view rather than two framed boxes. */
+.chat-layout { gap: var(--space-8); }
+.chat-main { background: transparent !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; overflow: visible; }
+@media (min-width: 921px) {
+  .chat-list {
+    background: transparent !important; border: 0 !important; border-radius: 0 !important;
+    box-shadow: none !important; padding: 0 var(--space-6) 0 0;
+  }
+  .chat-session.is-active { background: var(--surface-offset) !important; box-shadow: none !important; }
+}
+.chat-session.is-active { box-shadow: none !important; }
+.chat-list-head { border-bottom: 1px solid var(--divider); padding-bottom: var(--space-3); }
+.chat-session { border-radius: var(--radius-sm) !important; }
+
+/* Home rhythm: more air at the top, brief first on every screen. */
+.home-top { grid-template-areas: 'brief' 'actions' 'sectors'; }
+.home-brief { grid-area: brief; }
+.home-actions { grid-area: actions; }
+.home-sectors { grid-area: sectors; min-width: 0; }
+@media (min-width: 900px) {
+  .home-top {
+    grid-template-columns: 1.1fr 1fr;
+    grid-template-areas: 'brief actions' 'sectors actions';
+    gap: var(--space-8) var(--space-10);
+    align-items: start;
+  }
+}
+.home h1 { margin-bottom: var(--space-8); }
+.pulse { margin: var(--space-6) 0 var(--space-10); }
+@media (min-width: 640px) {
+  .pulse-item, .pulse-breadth { padding: var(--space-5); }
+}
+
+/* Remaining flat details: empty states, chat bubbles and the mobile drawer. */
+.empty { border: 0 !important; background: transparent !important; }
+.chat-bubble { border: 0 !important; box-shadow: none !important; background: var(--surface-offset) !important; }
+.chat-msg.is-user .chat-bubble { background: var(--primary-soft) !important; }
+.chat-thoughts { border: 0 !important; background: transparent !important; }
+@media (max-width: 920px) {
+  .chat-list {
+    background: var(--bg) !important; border: 0 !important; border-radius: 0 !important;
+    box-shadow: var(--shadow-lg) !important; padding: var(--space-4) !important;
+  }
+}
+@media (min-width: 720px) {
+  .card-grid { gap: var(--space-8) var(--space-10); }
+}
