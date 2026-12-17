@@ -5,12 +5,21 @@ import {
 } from './ui.js';
 import {
   loadIndex, loadFundamentals, loadStatus, loadHistory, analyzeSymbol, cachedAnalysis,
-  getHistory, scanUniverse, resetCaches, hydrateAnalyses,
+  getHistory, scanUniverse, resetCaches, hydrateAnalyses, loadNews,
 } from './api.js';
 import { createChart, sparkline, gaugeSvg, refreshPalette } from './charts.js';
 import { patch } from './patch.js';
 import { pruneForecasts, listForecasts, clearForecasts, TTL_MS } from './cache.js';
 import engine from './engine.js';
+import { ABOUT, PRIVACY, TERMS, UPDATED } from './legal.js';
+import {
+  newSession, loadSessions, saveSessions, renderMarkdown, callZai, DEFAULT_MODEL,
+} from './chat.js';
+
+/* The assistant key is a secret: it stays in local storage, never a cookie. */
+function readStoredKey() {
+  try { return localStorage.getItem('finanx.zai.key') || ''; } catch { return ''; }
+}
 
 const state = {
   index: null,
@@ -25,6 +34,10 @@ const state = {
   timers: [],
   settings: { q: '', limit: 40 },
   cacheRows: null,
+  news: null,
+  discoveredMax: 0,
+  chat: { sessions: [], activeId: null, busy: false, editing: null },
+  assistant: { key: readStoredKey(), model: DEFAULT_MODEL },
   charts: [],
   loadToken: 0,
 };
@@ -39,6 +52,7 @@ async function boot() {
     const [index, fundamentals] = await Promise.all([loadIndex(), loadFundamentals()]);
     state.index = index;
     state.fundamentals = fundamentals;
+    loadNews().then((news) => { state.news = news; if (state.route.name !== 'stock') softRender(); }).catch(() => {});
     state.scan.total = index.stocks.length;
     state.fcSymbol = index.stocks[0]?.symbol || 'AAPL';
     startEngine();
@@ -110,7 +124,7 @@ function startEngine() {
     if (type === 'result') {
       const { symbol } = payload;
       updateScanUI();
-      if (['markets', 'screener', 'watchlist', 'forecast'].includes(state.route.name)) {
+      if (['markets', 'screener', 'watchlist', 'discover'].includes(state.route.name)) {
         debouncedStreamRefresh();
       }
       if (state.route.name === 'stock' && state.route.param === symbol) {
@@ -175,7 +189,7 @@ const debouncedStreamRefresh = streamScheduler(() => {
   if (state.route.name === 'screener') refreshScreenerRows();
   if (state.route.name === 'markets') refreshMarketLists();
   if (state.route.name === 'watchlist') refreshWatchlist();
-  if (state.route.name === 'forecast') refreshForecastPanels();
+  if (state.route.name === 'discover') softRender();
 }, 300);
 
 /* ------------------------------------------------------------------ */
@@ -282,17 +296,32 @@ function parseRoute() {
   const hash = location.hash.replace(/^#/, '') || '/markets';
   const parts = hash.split('/').filter(Boolean);
   if (parts[0] === 'stock' && parts[1]) return { name: 'stock', param: decodeURIComponent(parts[1]).toUpperCase() };
-  if (['markets', 'screener', 'forecast', 'watchlist', 'model', 'settings'].includes(parts[0])) {
-    return { name: parts[0], param: null };
-  }
+  if (parts[0] === 'news' && parts[1]) return { name: 'article', param: decodeURIComponent(parts[1]) };
+  const known = ['markets', 'screener', 'watchlist', 'model', 'settings', 'discover', 'cached', 'news', 'about', 'privacy', 'terms', 'how', 'assistant'];
+  if (known.includes(parts[0])) return { name: parts[0], param: null };
   return { name: 'markets', param: null };
 }
 
+/* Which top-level tab should look selected for a given route. */
+const NAV_PARENT = {
+  stock: 'markets',
+  article: 'discover',
+  news: 'discover',
+  cached: 'settings',
+  about: 'settings',
+  privacy: 'settings',
+  terms: 'settings',
+  how: 'settings',
+};
+
 function setActiveNav() {
-  if (['markets', 'screener', 'forecast', 'watchlist'].includes(state.route.name)) {
+  if (['markets', 'discover', 'watchlist', 'assistant', 'settings'].includes(state.route.name)) {
     state.lastNav = state.route.name;
   }
-  const name = state.route.name === 'stock' ? state.lastNav : state.route.name;
+  const mapped = NAV_PARENT[state.route.name];
+  const name = state.route.name === 'stock'
+    ? state.lastNav
+    : (mapped === undefined ? state.route.name : mapped) || state.route.name;
   $$('[data-nav]').forEach((a) => {
     if (a.dataset.nav === name) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
@@ -303,11 +332,19 @@ function viewFor(name) {
   return {
     markets: viewMarkets,
     screener: viewScreener,
-    forecast: viewForecast,
     watchlist: viewWatchlist,
     stock: viewStock,
-    model: viewModel,
     settings: viewSettings,
+    discover: viewDiscover,
+    cached: viewCached,
+    news: viewNews,
+    article: viewArticle,
+    about: viewAbout,
+    privacy: viewPrivacy,
+    terms: viewTerms,
+    how: viewModel,
+    model: viewModel,
+    assistant: viewAssistant,
   }[name] || viewMarkets;
 }
 
@@ -450,6 +487,8 @@ function viewMarkets() {
       </div>
     </div>
 
+    ${briefingPanelHtml()}
+
     <div class="index-strip stagger card-grid">
       ${d.indices.map((i) => `
         <article class="index-card">
@@ -461,6 +500,8 @@ function viewMarkets() {
           <div class="spark">${sparkline(i.spark, { color: i.changePct >= 0 ? 'var(--up)' : 'var(--down)' })}</div>
         </article>`).join('')}
     </div>
+
+    ${newsSectionHtml(5)}
 
     <div class="layout-split" style="margin-bottom:var(--space-5)">
       <section class="panel" aria-labelledby="pulse-title">
@@ -760,76 +801,8 @@ function refreshScreenerRows() {
 }
 
 /* ------------------------------------------------------------------ */
-/* Views — Forecast lab                                               */
+/* Forecast building blocks                                           */
 /* ------------------------------------------------------------------ */
-
-function forecastSymbol() {
-  if (state.fcSymbol && stock(state.fcSymbol)) return state.fcSymbol;
-  return state.index?.stocks[0]?.symbol || 'AAPL';
-}
-
-function viewForecast() {
-  if (!state.index) return '';
-  const symbol = forecastSymbol();
-  const s = stock(symbol);
-  return `
-  <div class="view">
-    <div class="view-head">
-      <div>
-        <p class="eyebrow">Ensemble forecast</p>
-        <h1>Forecast lab</h1>
-        <p class="view-sub">A 90-day projection with an 80% confidence cone, built from the live ensemble on ${state.index.stocks.length} tickers.</p>
-      </div>
-      <div class="view-actions">
-        <button class="btn btn-sm" id="fc-prev" aria-label="Previous ticker">←</button>
-        <select class="select" id="fc-symbol" aria-label="Select ticker" data-testid="select-forecast-symbol">
-          ${state.index.stocks.map((x) => `<option value="${esc(x.symbol)}" ${x.symbol === symbol ? 'selected' : ''}>${esc(x.symbol)} — ${esc(x.name)}</option>`).join('')}
-        </select>
-        <button class="btn btn-sm" id="fc-next" aria-label="Next ticker">→</button>
-        ${starButton(symbol)}
-      </div>
-    </div>
-
-    <section class="panel" style="margin-bottom:var(--space-5)">
-      <div class="panel-head">
-        <h2>${esc(s?.name || symbol)} <span class="mono" style="color:var(--text-faint);font-weight:400">${esc(symbol)}</span></h2>
-        <div class="view-actions">
-          <span class="chip" id="fc-price">$${fmtPrice(s?.price)}</span>
-          ${deltaEl(s?.changePct)}
-        </div>
-      </div>
-      <div class="chart-wrap" id="fc-chart" style="min-height:320px"></div>
-      <div class="chart-legend">
-        <span style="color:#e9ebee"><i class="legend-dash" style="background:currentColor"></i> Price</span>
-        <span style="color:var(--primary)"><i class="legend-dash" style="background:currentColor"></i> Median forecast</span>
-        <span style="color:var(--primary)"><i class="legend-dash" style="background:currentColor;opacity:.5"></i> 80% cone</span>
-      </div>
-    </section>
-
-    <div class="layout-split" style="margin-bottom:var(--space-5)">
-      <section class="panel">
-        <div class="panel-head"><h2>Expected path</h2><span class="panel-meta">model-implied</span></div>
-        <div class="panel-body" id="fc-horizons">${horizonSkeleton()}</div>
-      </section>
-      <section class="panel">
-        <div class="panel-head"><h2>Ensemble weights</h2><span class="panel-meta">by out-of-sample IC</span></div>
-        <div class="panel-body" id="fc-models">${skeletonBlock(3)}</div>
-      </section>
-    </div>
-
-    <div class="layout-split-even">
-      <section class="panel">
-        <div class="panel-head"><h2>Walk-forward backtest</h2><span class="panel-meta">holdout period</span></div>
-        <div class="chart-wrap" id="fc-backtest" style="min-height:200px"></div>
-        <div class="panel-body" id="fc-backtest-stats" style="padding-top:0">${skeletonBlock(2)}</div>
-      </section>
-      <section class="panel">
-        <div class="panel-head"><h2>Signal drivers</h2><span class="panel-meta">largest feature effects</span></div>
-        <div class="panel-body" id="fc-drivers">${skeletonBlock(3)}</div>
-      </section>
-    </div>
-  </div>`;
-}
 
 function horizonSkeleton() {
   return `<div class="horizon-grid">${Array.from({ length: 4 }, () => `<div class="horizon"><div class="skel skel-line" style="width:40%"></div><div class="skel skel-line" style="width:70%"></div></div>`).join('')}</div>`;
@@ -898,15 +871,6 @@ function backtestStatsHtml(a) {
   </dl>`;
 }
 
-function refreshForecastPanels() {
-  const symbol = forecastSymbol();
-  const a = analysis(symbol);
-  patch($('#fc-horizons'), horizonHtml(a));
-  patch($('#fc-models'), modelsHtml(a));
-  patch($('#fc-drivers'), driversHtml(a));
-  patch($('#fc-backtest-stats'), backtestStatsHtml(a));
-}
-
 /* ------------------------------------------------------------------ */
 /* Views — Stock detail                                               */
 /* ------------------------------------------------------------------ */
@@ -936,7 +900,6 @@ function viewStock() {
             <span class="sym">${esc(symbol)}</span>
             <span class="chip">${esc(s.sector || '—')}</span>
             ${s.industry || f.industry ? `<span class="chip">${esc(f.industry || s.industry)}</span>` : ''}
-            <a class="panel-head-link" href="#/forecast" data-set-fc="${esc(symbol)}">Forecast lab →</a>
           </div>
         </div>
       </div>
@@ -1001,6 +964,23 @@ function viewStock() {
         </section>
       </div>
     </div>
+
+    <div class="layout-split-even" style="margin-bottom:var(--space-5)">
+      <section class="panel">
+        <div class="panel-head"><h2>Walk-forward backtest</h2><span class="panel-meta">holdout period</span></div>
+        <div class="chart-wrap" id="stock-backtest" style="min-height:200px"></div>
+        <div class="panel-body" id="stock-backtest-stats" style="padding-top:0">${skeletonBlock(2)}</div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>Ensemble weights</h2><span class="panel-meta">by out-of-sample IC</span></div>
+        <div class="panel-body" id="stock-models">${skeletonBlock(3)}</div>
+      </section>
+    </div>
+
+    <section class="panel" style="margin-bottom:var(--space-5)">
+      <div class="panel-head"><h2>Signal drivers</h2><span class="panel-meta">largest feature effects</span></div>
+      <div class="panel-body" id="stock-drivers">${skeletonBlock(3)}</div>
+    </section>
 
     <section class="panel" style="margin-bottom:var(--space-5)">
       <div class="panel-head"><h2>Technicals &amp; risk</h2><span class="panel-meta">price-derived</span></div>
@@ -1237,13 +1217,14 @@ function clockOf(ms) {
 
 function viewSettings() {
   const theme = currentTheme();
+  const keySet = Boolean(state.assistant.key);
   return `
   <div class="view">
     <div class="view-head">
       <div>
         <p class="eyebrow">This device</p>
         <h1>Settings</h1>
-        <p class="view-sub">What Finanx keeps on this device, how much space it takes, and when each forecast was last rebuilt.</p>
+        <p class="view-sub">What Finanx keeps on this device, how much space it takes, and how the assistant talks to its model.</p>
       </div>
     </div>
 
@@ -1258,76 +1239,67 @@ function viewSettings() {
     </section>
 
     <section class="panel" style="margin-bottom:var(--space-5)">
-      <div class="panel-head"><h2>Scan control</h2><span class="panel-meta" id="scan-state">running on this device</span></div>
+      <div class="panel-head"><h2>Finanx Assistant</h2><span class="panel-meta">${keySet ? 'key saved on this device' : 'no key yet'}</span></div>
       <div class="panel-body">
-        <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-4)">The engine batches through the universe two tickers at a time, refilling its queue as forecasts expire and asking for newly discovered names every couple of minutes. Every forecast carries a seven-second ceiling, and every data read carries a twelve-second ceiling, so nothing can hang.</p>
-        <dl class="stat-grid" style="border:1px solid var(--divider);border-radius:var(--radius-md);overflow:hidden;margin-bottom:var(--space-4)">
-          <div class="stat"><dt>Indexed</dt><dd data-scan-indexed>0</dd></div>
-          <div class="stat"><dt>Queued</dt><dd data-scan-queued>0</dd></div>
-          <div class="stat"><dt>In flight</dt><dd data-scan-inflight>0</dd></div>
-          <div class="stat"><dt>Timeouts</dt><dd data-scan-timeouts>0</dd></div>
-          <div class="stat"><dt>Re-indexed</dt><dd data-scan-reindexed>0</dd></div>
-        </dl>
-        <div style="display:flex;flex-wrap:wrap;gap:var(--space-2)">
-          <button class="btn btn-sm" id="scan-pause" type="button">Pause scan</button>
-          <button class="btn btn-sm" id="scan-restart" type="button">Hard restart scan</button>
+        <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-4)">The assistant writes briefings and answers questions with Z.AI. Paste a key below and it is kept in this browser only, never in the published site. Without a key the assistant still reads the market and replies from cached data.</p>
+        <div class="field-row">
+          <label class="field">
+            <span>Z.AI API key</span>
+            <input class="input" id="zai-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your key" value="${esc(state.assistant.key)}" />
+          </label>
+        </div>
+        <p class="scan-status" data-note style="margin-top:var(--space-3)">Answers come from <b>${esc(state.assistant.model)}</b>, the free Z.AI tier, so nothing is billed to your account.</p>
+        <div style="display:flex;flex-wrap:wrap;gap:var(--space-2);margin-top:var(--space-4)">
+          <button class="btn btn-sm btn-primary" id="zai-save" type="button">Save key</button>
+          <button class="btn btn-sm" id="zai-clear" type="button">Remove key</button>
+          <a class="btn btn-sm" href="#/assistant">Open assistant</a>
         </div>
       </div>
     </section>
 
-    <section class="panel">
+    <section class="panel" style="margin-bottom:var(--space-5)">
       <div class="panel-head">
-        <h2>Forecast cache</h2>
+        <h2>Cached forecasts</h2>
         <span class="panel-meta" id="cs-stamp">Reading device storage…</span>
       </div>
       <div class="panel-body">
-        <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-4)">Each forecast is stored in this browser for twelve hours, or until the live price moves far enough to invalidate it. Sizes are the saved record for that ticker.</p>
+        <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-4)">Each forecast is stored in this browser for twelve hours, or until the live price moves far enough to invalidate it. The newest few are previewed here.</p>
         <div id="cache-summary"></div>
-        <div class="filter-bar" style="margin:var(--space-4) 0 var(--space-3)">
-          <label class="search-input-wrap">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/></svg>
-            <input class="input" id="cs-q" type="search" placeholder="Filter by ticker" value="${esc(state.settings.q)}" aria-label="Filter cached tickers" />
-          </label>
-          <button class="btn btn-sm" id="cs-clear" type="button">Clear cached forecasts</button>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table" aria-label="Cached forecasts on this device">
+        <div class="table-wrap" style="margin-top:var(--space-4)">
+          <table class="data-table data-table-compact" aria-label="Recent cached forecasts">
             <thead>
               <tr>
                 <th scope="col">Ticker</th>
                 <th scope="col">Last forecast</th>
-                <th scope="col">Cache size</th>
+                <th scope="col" class="col-size">Cache size</th>
                 <th scope="col">Expires</th>
-                <th scope="col">Price at forecast</th>
               </tr>
             </thead>
             <tbody id="cache-body"></tbody>
           </table>
         </div>
-        <div id="cs-more-wrap" hidden style="margin-top:var(--space-4)">
-          <button class="btn btn-sm" id="cs-more" type="button">Show all</button>
+        <div style="display:flex;flex-wrap:wrap;gap:var(--space-2);margin-top:var(--space-4)">
+          <a class="btn btn-sm" href="#/cached">Open all cached stocks</a>
+          <button class="btn btn-sm" id="cs-clear" type="button">Clear cached forecasts</button>
         </div>
-        <p class="scan-status" style="margin-top:var(--space-4)">Stored locally in IndexedDB. Clearing it only affects this device; the published market data is untouched.</p>
       </div>
     </section>
 
-    <section class="panel" style="margin-top:var(--space-5)">
-      <div class="panel-head"><h2>About</h2><span class="panel-meta">app, privacy, terms</span></div>
+    <section class="panel" style="margin-bottom:var(--space-5)">
+      <div class="panel-head"><h2>Offline and install</h2><span class="panel-meta">progressive web app</span></div>
       <div class="panel-body">
-        <button class="btn btn-sm" id="about-toggle" type="button" aria-expanded="false" aria-controls="about-body">About Finanx</button>
-        <div id="about-body" hidden style="margin-top:var(--space-4)">
-          <p class="prose" style="font-size:var(--text-sm)">Finanx is an educational market research tool. It scores US equities with a small machine-learning ensemble that runs entirely in your browser, over price history published from yfinance. It is not a broker, it does not hold money, and it cannot place orders.</p>
-          <p style="margin-top:var(--space-3)"><a class="btn btn-sm" href="#/model">How Finanx works</a></p>
+        <p class="prose" style="font-size:var(--text-sm)">Installing Finanx keeps the app shell, the latest market snapshot and your cached forecasts available without a connection. Use your browser's install control, or the install button in the header when it appears.</p>
+      </div>
+    </section>
 
-          <h3 style="margin-top:var(--space-5)">Privacy policy</h3>
-          <p class="prose" style="font-size:var(--text-sm)">Last updated 16 December 2026. Finanx has no accounts, no sign-in and no server of its own. The app is served as static files from GitHub Pages, which may log the IP address and user agent of any request as part of normal web hosting.</p>
-          <p class="prose" style="font-size:var(--text-sm);margin-top:var(--space-3)">Everything you create stays on your device. Your watchlist, theme choice and cached forecasts are stored in your browser's local storage and IndexedDB, and are never uploaded. Forecasts are computed locally, so no price data or portfolio information leaves your browser.</p>
-          <p class="prose" style="font-size:var(--text-sm);margin-top:var(--space-3)">There are no analytics, advertising or tracking scripts, and no cookies are set by Finanx. Clearing your browser data, or using the clear button above, removes everything the app has stored. Market data is requested from the same GitHub Pages origin that serves the app.</p>
-
-          <h3 style="margin-top:var(--space-5)">Terms of service</h3>
-          <p class="prose" style="font-size:var(--text-sm)">Last updated 16 December 2026. By using Finanx you agree to these terms. Finanx is provided for information and education only. Nothing in the app is investment advice, a recommendation, or an offer to buy or sell any security, and no output should be relied on as the basis for a financial decision.</p>
-          <p class="prose" style="font-size:var(--text-sm);margin-top:var(--space-3)">Model output is statistical and can be wrong. Forecasts, scores, rankings and backtests are estimates built from historical data, they can be incomplete or delayed, and past performance does not indicate future results. You are responsible for your own decisions and for verifying any figure before acting on it.</p>
-          <p class="prose" style="font-size:var(--text-sm);margin-top:var(--space-3)">The app is provided "as is", without warranties of any kind, express or implied, including fitness for a particular purpose. To the fullest extent permitted by law, Finanx and its authors are not liable for any loss or damage arising from use of the app or reliance on its output. These terms are governed by the laws of England and Wales. Continued use after a change to these terms means you accept the updated version.</p>
+    <section class="panel">
+      <div class="panel-head"><h2>About</h2><span class="panel-meta">last updated ${esc(UPDATED)}</span></div>
+      <div class="panel-body">
+        <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-4)">Finanx is an educational market research tool. It scores US equities with a machine-learning ensemble that runs entirely in your browser, over price history published from yfinance. It is not a broker, it does not hold money, and it cannot place orders.</p>
+        <div class="legal-actions">
+          <a class="btn btn-sm" href="#/about">About Finanx</a>
+          <a class="btn btn-sm" href="#/terms">Terms of service</a>
+          <a class="btn btn-sm" href="#/privacy">Privacy policy</a>
         </div>
       </div>
     </section>
@@ -1353,7 +1325,8 @@ function cachedRows() {
   return filtered.sort((a, b) => b.savedAt - a.savedAt);
 }
 
-function renderCacheTable() {
+function renderCacheTable(opts = {}) {
+  const preview = Boolean(opts.preview);
   const rows = cachedRows();
   const totalBytes = rows.reduce((sum, r) => sum + (Number.isFinite(r.size) ? r.size : 0), 0);
   const newest = rows.length ? rows[0].savedAt : null;
@@ -1367,9 +1340,13 @@ function renderCacheTable() {
     <div class="stat"><dt>Total size</dt><dd>${fmtBytes(totalBytes)}</dd></div>
     <div class="stat"><dt>Newest forecast</dt><dd>${newest ? esc(timeAgo(new Date(newest).toISOString())) : '—'}</dd></div>
     <div class="stat"><dt>Oldest forecast</dt><dd>${oldest ? esc(timeAgo(new Date(oldest).toISOString())) : '—'}</dd></div>
-  </dl>`);
+  </dl>${rows.length ? '' : '<p class="scan-status" data-note style="margin-top:var(--space-3)">No forecasts cached yet. They appear here as the engine works through the universe.</p>'}`);
 
-  const limit = Number.isFinite(state.settings.limit) ? state.settings.limit : rows.length;
+  const body = $('#cache-body');
+  const table = body ? body.closest('table') : null;
+  if (table) table.hidden = rows.length === 0;
+
+  const limit = preview ? 5 : (Number.isFinite(state.settings.limit) ? state.settings.limit : rows.length);
   const visible = rows.slice(0, limit);
   patch($('#cache-body'), visible.map((r) => `
     <tr data-row="${esc(r.symbol)}">
@@ -1385,14 +1362,14 @@ function renderCacheTable() {
         <span style="display:block">${esc(timeAgo(new Date(r.savedAt).toISOString()))}</span>
         <span class="flat" style="display:block;font-size:0.6875rem">${esc(clockOf(r.savedAt))}</span>
       </time></td>
-      <td class="mono">${fmtBytes(r.size)}</td>
+      <td class="mono col-size">${fmtBytes(r.size)}</td>
       <td>${r.expiresIn > 0 ? `in ${fmtSpan(r.expiresIn)}` : '<span class="flat">expired</span>'}</td>
-      <td>${Number.isFinite(r.price) ? `$${fmtPrice(r.price)}` : '<span class="flat">—</span>'}</td>
-    </tr>`).join('') || `<tr><td colspan="5"><div class="table-empty">No forecasts cached on this device yet. They appear as the engine works through the universe.</div></td></tr>`);
+      ${preview ? '' : `<td class="col-price">${Number.isFinite(r.price) ? `$${fmtPrice(r.price)}` : '<span class="flat">—</span>'}</td>`}
+    </tr>`).join('') || `<tr><td colspan="${preview ? 4 : 5}"><div class="table-empty">No forecasts cached on this device yet. They appear as the engine works through the universe.</div></td></tr>`);
 
   const moreWrap = $('#cs-more-wrap');
   const moreBtn = $('#cs-more');
-  if (moreWrap && moreBtn) {
+  if (!preview && moreWrap && moreBtn) {
     moreWrap.hidden = rows.length <= limit;
     moreBtn.textContent = `Show all ${fmtNumber(rows.length)} tickers`;
   }
@@ -1404,7 +1381,8 @@ async function loadCacheRows() {
   } catch {
     state.cacheRows = [];
   }
-  if (state.route.name === 'settings') renderCacheTable();
+  if (state.route.name === 'settings') renderCacheTable({ preview: true });
+  else if (state.route.name === 'cached') renderCacheTable();
 }
 
 function mountSettings() {
@@ -1416,6 +1394,36 @@ function mountSettings() {
     });
   });
 
+  $('#cs-clear')?.addEventListener('click', async () => {
+    await clearForecasts();
+    state.cacheRows = [];
+    renderCacheTable({ preview: true });
+    toast('Cached forecasts cleared from this device');
+  });
+
+  $('#zai-save')?.addEventListener('click', () => {
+    const key = $('#zai-key')?.value.trim() || '';
+    state.assistant.key = key;
+    state.assistant.model = DEFAULT_MODEL;
+    try { localStorage.setItem('finanx.zai.key', key); } catch { /* storage blocked: session only */ }
+    render();
+    toast(key ? 'Assistant key saved on this device' : 'Key cleared');
+  });
+
+  $('#zai-clear')?.addEventListener('click', () => {
+    state.assistant.key = '';
+    try { localStorage.removeItem('finanx.zai.key'); } catch { /* ignore */ }
+    const field = $('#zai-key');
+    if (field) field.value = '';
+    toast('Assistant key removed');
+  });
+
+  loadCacheRows();
+  clearInterval(state.cacheTimer);
+  state.cacheTimer = setInterval(loadCacheRows, 20000);
+}
+
+function mountCached() {
   $('#cs-q')?.addEventListener('input', debounce((e) => {
     state.settings.q = e.target.value;
     renderCacheTable();
@@ -1433,29 +1441,6 @@ function mountSettings() {
     toast('Cached forecasts cleared from this device');
   });
 
-  $('#scan-pause')?.addEventListener('click', () => {
-    const next = !engine.status().paused;
-    engine.pause(next);
-    updateScanUI();
-    toast(next ? 'Scan paused' : 'Scan resumed');
-  });
-
-  $('#scan-restart')?.addEventListener('click', () => {
-    engine.hardReset();
-    updateScanUI();
-    toast('Scan restarted from a fresh batch');
-  });
-
-  $('#about-toggle')?.addEventListener('click', (e) => {
-    const body = $('#about-body');
-    if (!body) return;
-    const open = body.hidden;
-    body.hidden = !open;
-    e.currentTarget.setAttribute('aria-expanded', String(open));
-    e.currentTarget.textContent = open ? 'Hide about' : 'About Finanx';
-  });
-
-  updateScanUI();
   loadCacheRows();
   clearInterval(state.cacheTimer);
   state.cacheTimer = setInterval(loadCacheRows, 20000);
@@ -1709,6 +1694,8 @@ async function mountBacktestChart(containerId, symbol) {
 
 function mountView() {
   state.loadToken++;
+  clearInterval(state.cacheTimer);
+  clearInterval(state.discoverTimer);
   hideTooltip();
   bindStars();
 
@@ -1755,12 +1742,29 @@ function mountView() {
     $('#screen-signal')?.addEventListener('change', (e) => { state.screener.signal = e.target.value; refreshScreenerRows(); });
   }
 
-  if (route.name === 'forecast') {
-    mountForecastView();
+  if (route.name === 'markets') {
+    $('#brief-refresh')?.addEventListener('click', () => ensureAiBriefing(true));
+    ensureAiBriefing();
   }
 
   if (route.name === 'stock') {
     mountStockView(route.param);
+  }
+
+  if (route.name === 'discover') {
+    mountDiscover();
+  }
+
+  if (route.name === 'cached') {
+    mountCached();
+  }
+
+  if (route.name === 'assistant') {
+    mountAssistant();
+  }
+
+  if (route.name === 'news') {
+    mountNews();
   }
 
   if (route.name === 'watchlist') {
@@ -1769,40 +1773,6 @@ function mountView() {
 
   if (route.name === 'settings') {
     mountSettings();
-  }
-}
-
-function mountForecastView() {
-  const symbol = forecastSymbol();
-  refreshForecastPanels();
-  mountPriceChart('fc-chart', symbol, { withForecast: true, showMA: false });
-  mountBacktestChart('fc-backtest', symbol);
-  const select = $('#fc-symbol');
-  select?.addEventListener('change', (e) => {
-    state.fcSymbol = e.target.value;
-    render();
-  });
-  const list = state.index.stocks.map((s) => s.symbol);
-  const step = (delta) => {
-    const idx = list.indexOf(forecastSymbol());
-    const next = list[(idx + delta + list.length) % list.length];
-    state.fcSymbol = next;
-    render();
-  };
-  $('#fc-prev')?.addEventListener('click', () => step(-1));
-  $('#fc-next')?.addEventListener('click', () => step(1));
-
-  // Upgrade the chart once its analysis lands.
-  const a = analysis(symbol);
-  if (!a) {
-    analyzeSymbol(symbol, state.fundamentals[symbol]).then(() => {
-      if (state.route.name === 'forecast' && forecastSymbol() === symbol) {
-        destroyCharts();
-        refreshForecastPanels();
-        mountPriceChart('fc-chart', symbol, { withForecast: true, showMA: false });
-        mountBacktestChart('fc-backtest', symbol);
-      }
-    }).catch(() => {});
   }
 }
 
@@ -1816,8 +1786,10 @@ function mountStockView(symbol) {
       state.range = btn.dataset.range;
       $$('[data-range]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
       destroyCharts();
+      $('#stock-backtest')?.replaceChildren();
       mountPriceChart('stock-chart', symbol, { showMA: true });
       mountPriceChart('stock-forecast', symbol, { withForecast: true, showMA: false });
+      mountBacktestChart('stock-backtest', symbol);
     });
   });
 
@@ -1826,8 +1798,10 @@ function mountStockView(symbol) {
     showMA = !showMA;
     e.currentTarget.setAttribute('aria-pressed', String(showMA));
     destroyCharts();
+    $('#stock-backtest')?.replaceChildren();
     mountPriceChart('stock-chart', symbol, { showMA });
     mountPriceChart('stock-forecast', symbol, { withForecast: true, showMA: false });
+    mountBacktestChart('stock-backtest', symbol);
   });
 
   const a = analysis(symbol);
@@ -1841,6 +1815,928 @@ function mountStockView(symbol) {
     const hz = $('#stock-horizons');
     if (hz) hz.innerHTML = horizonHtml(a);
   }
+  refreshStockLab(symbol);
+}
+
+/* Backtest, weights and drivers used to live on a separate lab page. */
+function refreshStockLab(symbol) {
+  mountBacktestChart('stock-backtest', symbol);
+  const a = analysis(symbol);
+  if (!a) return;
+  const models = $('#stock-models');
+  const drivers = $('#stock-drivers');
+  const stats = $('#stock-backtest-stats');
+  if (models) models.innerHTML = modelsHtml(a);
+  if (drivers) drivers.innerHTML = driversHtml(a);
+  if (stats) stats.innerHTML = backtestStatsHtml(a);
+}
+
+
+/* ------------------------------------------------------------------ */
+/* News                                                              */
+/* ------------------------------------------------------------------ */
+
+function newsItems() {
+  return (state.news && Array.isArray(state.news.items)) ? state.news.items : [];
+}
+
+function newsById(id) {
+  return newsItems().find((n) => n.id === id) || null;
+}
+
+function newsCardHtml(item, opts = {}) {
+  const media = `<span class="news-ph" aria-hidden="true">${esc(initials(item.publisher || 'News', 'FX'))}</span>${item.image
+    ? `<img src="${esc(item.image)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.style.display='none'" />`
+    : ''}`;
+  const meta = [item.publisher, item.publishedAt ? timeAgo(item.publishedAt) : null].filter(Boolean).join(' · ');
+  return `<a class="news-card" href="#/news/${esc(item.id)}">
+    <span class="news-media">${media}</span>
+    <span class="news-copy">
+      <span class="news-meta">${esc(meta)}</span>
+      <span class="news-title">${esc(item.title)}</span>
+      ${opts.summary === false ? '' : `<span class="news-sum">${esc(item.summary || '')}</span>`}
+      ${item.author ? `<span class="news-by">By ${esc(item.author)}</span>` : ''}
+    </span>
+  </a>`;
+}
+
+function newsSectionHtml(limit = 5) {
+  const items = newsItems().slice(0, limit);
+  return `<section class="news-section" aria-labelledby="news-head">
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">From the wires</p>
+        <h2 id="news-head">Market news</h2>
+      </div>
+      <a class="btn btn-sm" href="#/news">Open news</a>
+    </div>
+    ${items.length
+      ? `<div class="news-grid">${items.map((i) => newsCardHtml(i)).join('')}</div>`
+      : `<div class="panel"><div class="panel-body"><div class="skel skel-line" style="width:70%"></div><div class="skel skel-line" style="width:45%"></div><div class="skel skel-line" style="width:55%"></div></div></div>`}
+  </section>`;
+}
+
+function viewNews() {
+  const items = newsItems();
+  return `
+  <div class="view">
+    <div class="view-head">
+      <div>
+        <p class="eyebrow">Headlines · ${items.length} stories</p>
+        <h1>News</h1>
+        <p class="view-sub">Business and market reporting from the wires, with the Finanx context attached to every story.</p>
+      </div>
+      <div class="view-actions">
+        <a class="btn btn-sm" href="#/discover">Discover</a>
+      </div>
+    </div>
+    ${items.length
+      ? `<div class="news-grid news-grid-wide">${items.map((i) => newsCardHtml(i)).join('')}</div>`
+      : `<div class="empty"><h3>No stories loaded</h3><p>News arrives with the scheduled data refresh. Check back after the next update.</p></div>`}
+    <div class="disclaimer">Headlines, standfirsts and images belong to their publishers and link back to the original story.</div>
+  </div>`;
+}
+
+function viewArticle() {
+  const item = newsById(state.route.param);
+  if (!item) {
+    return `<div class="empty">
+      <h3>That story is no longer in the feed</h3>
+      <p>News rotates with each data refresh, and older links expire.</p>
+      <a class="btn btn-primary" href="#/news">Open news</a>
+    </div>`;
+  }
+  const tickers = (item.tickers || []).map((sym) => stock(sym)).filter(Boolean).slice(0, 4);
+  return `
+  <div class="view article-view">
+    <a class="back-link" href="#/news">← All news</a>
+    <article>
+      <header class="article-head">
+        <p class="eyebrow">${esc(item.publisher || 'News')}</p>
+        <h1>${esc(item.title)}</h1>
+        <p class="article-byline">
+          ${item.author ? `<span>By ${esc(item.author)}</span>` : ''}
+          ${item.publishedAt ? `<time datetime="${esc(item.publishedAt)}">${esc(new Date(item.publishedAt).toUTCString())}</time>` : ''}
+        </p>
+      </header>
+      ${item.image ? `<figure class="article-figure"><img src="${esc(item.image)}" alt="" referrerpolicy="no-referrer" loading="eager" onerror="this.closest('figure').style.display='none'" /></figure>` : ''}
+      <div class="article-body">
+        <p class="lede">${esc(item.summary || 'The publisher did not include a summary for this story.')}</p>
+        <div class="article-source">
+          <p>Finanx shows the standfirst and image supplied by ${esc(item.publisher || 'the publisher')}. The full article is published on their site.</p>
+          <a class="btn btn-primary" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">Read the full story on ${esc(item.publisher || 'the source')} ↗</a>
+        </div>
+        ${tickers.length ? `<section class="article-tickers">
+          <h2>Companies in this story</h2>
+          <div class="watch-grid">${tickers.map((t) => `
+            <a class="watch-card" href="#/stock/${esc(t.symbol)}">
+              <span class="watch-name"><span class="w-sym">${esc(t.symbol)}</span><span class="w-co">${esc(t.name)}</span></span>
+              <span class="w-px">$${fmtPrice(t.price)}</span>
+              <span class="w-ch ${pctClass(t.changePct)}">${fmtPct(t.changePct)}</span>
+              <span class="w-spark">${sparkline(t.spark, { width: 96, height: 28 })}</span>
+            </a>`).join('')}</div>
+        </section>` : ''}
+      </div>
+    </article>
+  </div>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Assistant briefing                                                */
+/* ------------------------------------------------------------------ */
+
+function briefingFacts() {
+  const d = state.index || {};
+  const b = d.breadth || {};
+  const indices = (d.indices || []).map((i) => ({ ...i, bare: (i.symbol || '').replace('^', '') }));
+  const spy = indices.find((i) => i.bare === 'SPY') || indices[0] || null;
+  const priced = (d.stocks || []).filter((s) => Number.isFinite(s.changePct));
+  const gainers = [...priced].sort((a, b2) => b2.changePct - a.changePct).slice(0, 3);
+  const losers = [...priced].sort((a, b2) => a.changePct - b2.changePct).slice(0, 3);
+  let picks = engine.top(5).map((r) => ({
+    symbol: r.symbol, score: r.score, exp21: Number.isFinite(r.exp21) ? r.exp21 : null, signal: r.signal,
+  }));
+  if (!picks.length) {
+    picks = (d.stocks || [])
+      .map((s2) => ({ s: s2, a: analysis(s2.symbol) }))
+      .filter((x) => x.a)
+      .sort((x, y) => y.a.score - x.a.score)
+      .slice(0, 5)
+      .map(({ s: s2, a }) => ({ symbol: s2.symbol, score: a.score, exp21: a.exp21, signal: a.signal }));
+  }
+  const sectors = [...(d.sectors || [])].sort((a, b2) => (b2.changePct || 0) - (a.changePct || 0));
+  return { d, b, indices, spy, gainers, losers, picks, sectors, watch: [...state.watch] };
+}
+
+function localBriefing() {
+  const f = briefingFacts();
+  if (!state.index) return '';
+  const b = f.b;
+  const dir = f.spy && f.spy.changePct >= 0 ? 'higher' : 'lower';
+  const leaders = f.gainers.map((s) => `$${s.symbol} ${fmtPct(s.changePct)}`).join(', ');
+  const laggards = f.losers.map((s) => `$${s.symbol} ${fmtPct(s.changePct)}`).join(', ');
+  const sectorLine = f.sectors.length
+    ? `${f.sectors[0].name} leads at ${fmtPct(f.sectors[0].changePct)}, while ${f.sectors[f.sectors.length - 1].name} lags at ${fmtPct(f.sectors[f.sectors.length - 1].changePct)}.`
+    : '';
+  const pickLine = f.picks.length
+    ? f.picks.map((p) => {
+      const exp = Number.isFinite(p.exp21) ? ` with a 21-day expected move of ${fmtPct(p.exp21 * 100, 1)}` : '';
+      return `**$${p.symbol}** scores ${Math.round(p.score)}${exp}`;
+    }).join('; ')
+    : 'The ensemble is still working through the universe, so ranked ideas land shortly';
+  const first = f.indices[0];
+
+  return [
+    `The tape is trading ${dir}. ${f.spy ? `The ${f.spy.name} is ${fmtPct(f.spy.changePct)} at ${fmtIndex(f.spy.price)}` : 'Index data is loading'}, with ${b.advancers || 0} names advancing against ${b.decliners || 0} declining across the ${b.universe || f.d.stocks.length} equities Finanx tracks. ${Math.round(b.above50dma || 0)}% sit above their 50-day average, so the trend backdrop is ${(b.above50dma || 0) >= 55 ? 'constructive' : (b.above50dma || 0) >= 45 ? 'mixed' : 'defensive'}.`,
+    ``,
+    `**Session leaders.** ${leaders || 'No clear leaders yet'}. **Laggards.** ${laggards || 'No clear laggards yet'}. ${sectorLine}`,
+    ``,
+    `**What the models like.** ${pickLine}. Rankings refresh as the background engine finishes each forecast, and every name links straight to its cached page.`,
+    ``,
+    `**What to watch.** ${first ? `${first.name} at ${fmtPct(first.changePct)} sets the tone; ` : ''}breadth is the swing factor — if advancers hold above decliners the move usually carries into the close. Forecasts are statistical ranges, not promises, so size positions accordingly.`,
+  ].join('\n');
+}
+
+const BRIEF_KEY = 'finanx.brief.v1';
+
+function readBriefCache() {
+  try {
+    const raw = localStorage.getItem(BRIEF_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+}
+
+function briefingText() {
+  const cached = readBriefCache();
+  if (cached && cached.stamp && cached.stamp === state.index?.generatedAt && cached.text) return cached.text;
+  return localBriefing();
+}
+
+function briefingContext() {
+  const f = briefingFacts();
+  const fmtIdx = f.indices.map((i) => `${i.bare} ${fmtPct(i.changePct)} at ${fmtIndex(i.price)}`).join('; ');
+  const fmtMovers = (list) => list.map((s) => `${s.symbol} ${fmtPct(s.changePct)} (${s.sector || 'n/a'})`).join(', ');
+  const fmtPicks = f.picks.map((p) => `${p.symbol} score ${Math.round(p.score)}${Number.isFinite(p.exp21) ? ` exp21 ${(p.exp21 * 100).toFixed(1)}%` : ''} ${p.signal || ''}`).join('; ');
+  return [
+    `Snapshot generated ${state.index?.generatedAt || 'unknown'}. Universe ${f.d.stocks.length} US equities.`,
+    `Indices: ${fmtIdx}.`,
+    `Breadth: ${f.b.advancers || 0} advancing, ${f.b.decliners || 0} declining, ${Math.round(f.b.above50dma || 0)}% above the 50-day.`,
+    `Leaders: ${fmtMovers(f.gainers)}. Laggards: ${fmtMovers(f.losers)}.`,
+    `Sectors: ${f.sectors.map((s) => `${s.name} ${fmtPct(s.changePct)}`).join(', ')}.`,
+    `Model rankings: ${fmtPicks || 'not ready'}.`,
+    `Watchlist: ${f.watch.join(', ') || 'empty'}.`,
+  ].join('\n');
+}
+
+async function ensureAiBriefing(force = false) {
+  if (!state.assistant.key || !state.index) return;
+  const cached = readBriefCache();
+  if (!force && cached && cached.stamp === state.index.generatedAt && cached.text) return;
+  const body = $('#brief-body');
+  if (body) body.setAttribute('data-busy', 'true');
+  try {
+    const text = await callZai({
+      key: state.assistant.key,
+      model: state.assistant.model,
+      timeout: 30000,
+      messages: [
+        {
+          role: 'system',
+          content: 'You are Finanx Assistant, an equity market analyst writing the opening briefing inside a research app. Use the supplied snapshot only. Write 150 to 220 words in markdown with two or three short paragraphs and one bulleted list of three ideas. Bold tickers like **$NVDA** on first mention. Be specific with numbers, name the drivers, and end with one risk. No disclaimers beyond a short clause, no headings, no emoji.',
+        },
+        { role: 'user', content: `Write today's market briefing from this snapshot.\n\n${briefingContext()}` },
+      ],
+    });
+    try {
+      localStorage.setItem(BRIEF_KEY, JSON.stringify({ stamp: state.index.generatedAt, text }));
+    } catch { /* storage full */ }
+    const target = $('#brief-body');
+    if (target) {
+      target.innerHTML = renderMarkdown(text);
+      const stamp = $('#brief-stamp');
+      if (stamp) stamp.textContent = 'written by Z.AI';
+    }
+  } catch {
+    const stamp = $('#brief-stamp');
+    if (stamp) stamp.textContent = 'on-device summary';
+  } finally {
+    const bodyNow = $('#brief-body');
+    if (bodyNow) bodyNow.removeAttribute('data-busy');
+  }
+}
+
+function briefingPanelHtml() {
+  return `<section class="panel assistant-panel" aria-labelledby="brief-title">
+    <div class="panel-head">
+      <h2 id="brief-title">Finanx Assistant</h2>
+      <span class="panel-meta" id="brief-stamp">${state.assistant.key ? 'market briefing' : 'on-device summary'}</span>
+    </div>
+    <div class="panel-body brief-body" id="brief-body">${renderMarkdown(briefingText())}</div>
+    <div class="panel-foot">
+      <a class="btn btn-sm btn-primary" href="#/assistant">Open assistant</a>
+      ${state.assistant.key ? `<button class="btn btn-sm" id="brief-refresh" type="button">Rewrite with AI</button>` : `<a class="btn btn-sm" href="#/settings">Add a key for AI briefings</a>`}
+    </div>
+  </section>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Discover                                                          */
+/* ------------------------------------------------------------------ */
+
+function scoredList() {
+  if (!state.index) return [];
+  return state.index.stocks
+    .map((s) => ({ s, a: analysis(s.symbol) }))
+    .filter((x) => x.a && Number.isFinite(x.a.score));
+}
+
+function discoverRowHtml(row) {
+  const { s, a } = row;
+  return `<a class="pick-row" href="#/stock/${esc(s.symbol)}">
+    <span class="psym">${esc(s.symbol)}</span>
+    <span class="pname">${esc(s.name)}</span>
+    <span class="pscore">${Math.round(a.score)}</span>
+    <span class="pfc ${pctClass(a.exp21)}">${fmtPct(a.exp21 * 100, 1)}</span>
+    ${signalBadge(a.signal)}
+  </a>`;
+}
+
+function scanPanelHtml() {
+  return `<section class="panel" aria-labelledby="scan-title">
+    <div class="panel-head"><h2 id="scan-title">Scan from screen</h2><span class="panel-meta" id="scan-state">running on this device</span></div>
+    <div class="panel-body">
+      <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-4)">The engine batches through the universe two tickers at a time, refills its queue as forecasts expire and asks for newly discovered names every couple of minutes. Every forecast carries a seven-second ceiling and every data read twelve, so nothing can hang.</p>
+      <dl class="stat-grid" style="border:1px solid var(--divider);border-radius:var(--radius-md);overflow:hidden;margin-bottom:var(--space-4)">
+        <div class="stat"><dt>Indexed</dt><dd data-scan-indexed>0</dd></div>
+        <div class="stat"><dt>Queued</dt><dd data-scan-queued>0</dd></div>
+        <div class="stat"><dt>In flight</dt><dd data-scan-inflight>0</dd></div>
+        <div class="stat"><dt>Timeouts</dt><dd data-scan-timeouts>0</dd></div>
+        <div class="stat"><dt>Re-indexed</dt><dd data-scan-reindexed>0</dd></div>
+      </dl>
+      <div style="display:flex;flex-wrap:wrap;gap:var(--space-2)">
+        <button class="btn btn-sm" id="scan-pause" type="button">Pause scan</button>
+        <button class="btn btn-sm" id="scan-restart" type="button">Hard restart scan</button>
+      </div>
+    </div>
+  </section>`;
+}
+
+function discoverCacheHtml() {
+  const rows = (state.cacheRows || []).slice(0, 6);
+  if (!rows.length) {
+    return `<div class="panel-body"><p class="scan-status" data-note>Nothing indexed on this device yet. Forecasts appear here as the scanner works through the universe.</p></div>`;
+  }
+  return `<div class="pick-list">${rows.map((r) => {
+    const a = analysis(r.symbol);
+    const s = stock(r.symbol);
+    return `<a class="pick-row" href="#/stock/${esc(r.symbol)}">
+      <span class="psym">${esc(r.symbol)}</span>
+      <span class="pname">${esc(s?.name || r.symbol)}</span>
+      <span class="pscore">${a ? Math.round(a.score) : '—'}</span>
+      <span class="pfc ${a ? pctClass(a.exp21) : 'flat'}">${a ? fmtPct(a.exp21 * 100, 1) : '—'}</span>
+      <span class="pick-when">${esc(timeAgo(new Date(r.savedAt).toISOString()))}</span>
+    </a>`;
+  }).join('')}</div>`;
+}
+
+function viewDiscover() {
+  if (!state.index) return '';
+  const scored = scoredList().sort((x, y) => y.a.score - x.a.score);
+  const recommended = scored.slice(0, 6);
+  const opportunities = scored
+    .filter(({ s }) => Number.isFinite(s.high52) && s.high52 > 0 && Number.isFinite(s.price))
+    .map((row) => ({ ...row, off: ((row.s.high52 - row.s.price) / row.s.high52) * 100 }))
+    .filter((row) => row.off >= 12 && row.a.exp21 > 0 && row.a.score >= 52 && !/sell/.test(row.a.signal || ''))
+    .sort((x, y) => y.off - x.off)
+    .slice(0, 6);
+  const sectors = new Set([...state.watch].map((sym) => stock(sym)?.sector).filter(Boolean));
+  const forYou = scored.filter(({ s }) => sectors.has(s.sector) && !state.watch.has(s.symbol)).slice(0, 6);
+
+  const section = (id, title, meta, rows, empty, cols = false) => `
+    <section class="panel" aria-labelledby="${id}">
+      <div class="panel-head"><h2 id="${id}">${title}</h2><span class="panel-meta">${meta}</span></div>
+      ${rows.length ? `<div class="pick-list ${cols ? 'pick-cols' : ''}">${rows.map(discoverRowHtml).join('')}</div>` : `<div class="panel-body"><p class="scan-status" data-note>${empty}</p></div>`}
+    </section>`;
+
+  return `
+  <div class="view">
+    <div class="view-head">
+      <div>
+        <p class="eyebrow">Scanner · discovery · ideas</p>
+        <h1>Discover</h1>
+        <p class="view-sub">What the engine is indexing right now, what it ranks highest, and what is worth a look from where you already are.</p>
+      </div>
+      <div class="view-actions">
+        <span class="chip" id="scan-chip" data-tone="amber">${engine.status().running ? 'Engine live' : 'Models ready'}</span>
+        <a class="btn btn-sm" href="#/cached">Cached stocks</a>
+      </div>
+    </div>
+
+    ${scanPanelHtml()}
+
+    <section class="panel" aria-labelledby="indexed-title" style="margin-top:var(--space-5)">
+      <div class="panel-head">
+        <h2 id="indexed-title">Just indexed</h2>
+        <a class="panel-head-link" href="#/cached">All cached stocks →</a>
+      </div>
+      <div id="disc-cache">${discoverCacheHtml()}</div>
+    </section>
+
+    <div class="layout-split-even" style="margin-top:var(--space-5)">
+      ${section('rec-title', 'Recommended', 'highest model score', recommended, 'Rankings appear as the scanner scores names.')}
+      ${section('opp-title', 'Opportunities', 'double-digit off the high · model positive', opportunities, 'No qualifying setups right now. The screen needs a double-digit discount and a positive model view.')}
+    </div>
+
+    <div style="margin-top:var(--space-5)">
+      ${section('foryou-title', 'For you', sectors.size ? `sectors you follow · ${[...sectors].slice(0, 3).join(', ')}` : 'add watchlist names to tune this', forYou, sectors.size ? 'Nothing new in your sectors clears the ranking bar yet.' : 'Star a few tickers and this section fills with ideas from those sectors.', true)}
+    </div>
+
+    <div style="margin-top:var(--space-5)">
+      ${newsSectionHtml(4)}
+    </div>
+
+    <div class="disclaimer" style="margin-top:var(--space-5)">
+      Rankings are model output on end-of-day data, not investment advice. A high score means the ensemble favours the setup, not that the price must rise.
+    </div>
+  </div>`;
+}
+
+function viewCached() {
+  return `
+  <div class="view">
+    <div class="view-head">
+      <div>
+        <p class="eyebrow">This device</p>
+        <h1>Cached stocks</h1>
+        <p class="view-sub">Every forecast Finanx has saved in this browser, with its size and expiry.</p>
+      </div>
+      <div class="view-actions">
+        <a class="btn btn-sm" href="#/settings">Settings</a>
+      </div>
+    </div>
+
+    <section class="panel">
+      <div class="panel-head"><h2>Forecast cache</h2><span class="panel-meta" id="cs-stamp">Reading device storage…</span></div>
+      <div class="panel-body">
+        <div id="cache-summary"></div>
+        <div class="filter-bar" style="margin:var(--space-4) 0 var(--space-3)">
+          <label class="search-input-wrap">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/></svg>
+            <input class="input" id="cs-q" type="search" placeholder="Filter by ticker" value="${esc(state.settings.q)}" aria-label="Filter cached tickers" />
+          </label>
+          <button class="btn btn-sm" id="cs-clear" type="button">Clear cached forecasts</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table data-table-compact" aria-label="Cached forecasts on this device">
+            <thead>
+              <tr>
+                <th scope="col">Ticker</th>
+                <th scope="col">Last forecast</th>
+                <th scope="col" class="col-size">Cache size</th>
+                <th scope="col">Expires</th>
+                <th scope="col" class="col-price">Price at forecast</th>
+              </tr>
+            </thead>
+            <tbody id="cache-body"></tbody>
+          </table>
+        </div>
+        <div id="cs-more-wrap" hidden style="margin-top:var(--space-4)">
+          <button class="btn btn-sm" id="cs-more" type="button">Show all</button>
+        </div>
+        <p class="scan-status" data-note style="margin-top:var(--space-4)">Stored locally in IndexedDB. Clearing it only affects this device; the published market data is untouched.</p>
+      </div>
+    </section>
+  </div>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Legal pages                                                       */
+/* ------------------------------------------------------------------ */
+
+function legalView({ eyebrow, title, sub, body }) {
+  return `
+  <div class="view legal-view">
+    <a class="back-link" href="#/settings">← Settings</a>
+    <div class="view-head">
+      <div>
+        <p class="eyebrow">${esc(eyebrow)}</p>
+        <h1>${esc(title)}</h1>
+        <p class="view-sub">${esc(sub)}</p>
+      </div>
+    </div>
+    <article class="panel legal">
+      <div class="panel-body prose legal-body">${body}</div>
+    </article>
+  </div>`;
+}
+
+function viewAbout() {
+  return legalView({
+    eyebrow: 'About',
+    title: 'About Finanx',
+    sub: 'A browser-only market research workspace, built to explain rather than to sell.',
+    body: ABOUT,
+  });
+}
+
+function viewPrivacy() {
+  return legalView({
+    eyebrow: 'Legal',
+    title: 'Privacy policy',
+    sub: 'No accounts, no analytics, no server of our own.',
+    body: PRIVACY,
+  });
+}
+
+function viewTerms() {
+  return legalView({
+    eyebrow: 'Legal',
+    title: 'Terms of service',
+    sub: 'What Finanx is, and what it is not.',
+    body: TERMS,
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Assistant chat                                                    */
+/* ------------------------------------------------------------------ */
+
+function chatSessions() {
+  if (!state.chat.sessions.length) state.chat.sessions = loadSessions();
+  return state.chat.sessions;
+}
+
+function activeSession({ create = true } = {}) {
+  const sessions = chatSessions();
+  let session = sessions.find((s) => s.id === state.chat.activeId);
+  if (!session && create) {
+    session = sessions[0] || newSession();
+    if (!sessions.length) sessions.push(session);
+    state.chat.activeId = session.id;
+  }
+  return session || null;
+}
+
+function touchSession(session) {
+  session.updatedAt = Date.now();
+  const sessions = chatSessions();
+  const idx = sessions.findIndex((s) => s.id === session.id);
+  if (idx === -1) sessions.unshift(session);
+  else sessions[idx] = session;
+  saveSessions(sessions);
+}
+
+function chatMessageHtml(msg, index) {
+  if (msg.role === 'user') {
+    return `<div class="chat-msg is-user" data-msg="${index}">
+      <div class="chat-bubble">
+        <div class="chat-text">${renderMarkdown(msg.content)}</div>
+        <div class="chat-tools">
+          <button class="chat-tool" type="button" data-chat-edit="${index}">Edit</button>
+        </div>
+      </div>
+    </div>`;
+  }
+  return `<div class="chat-msg is-ai" data-msg="${index}">
+    <div class="chat-avatar" aria-hidden="true">F</div>
+    <div class="chat-bubble">
+      <div class="chat-text">${renderMarkdown(msg.content)}</div>
+      <div class="chat-tools">
+        <button class="chat-tool" type="button" data-chat-copy="${index}">Copy</button>
+        <button class="chat-tool" type="button" data-chat-regen="${index}">Regenerate</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function chatLogHtml(session) {
+  if (!session || !session.messages.length) {
+    return `<div class="chat-empty">
+      <h3>Ask about the market</h3>
+      <p>Finanx Assistant reads the same snapshot as the app: indices, breadth, sector moves, model rankings and your watchlist. Every ticker it names links to its page.</p>
+      <div class="chat-suggest">${[
+        'What is driving the market today?',
+        'Which names does the model rank highest?',
+        'Compare NVDA and AMD on the forecast.',
+        'Switch to light mode',
+      ].map((q) => `<button class="chip chip-btn" type="button" data-chat-suggest="${esc(q)}">${esc(q)}</button>`).join('')}</div>
+    </div>`;
+  }
+  return session.messages.map(chatMessageHtml).join('') + (state.chat.busy ? `<div class="chat-msg is-ai"><div class="chat-avatar" aria-hidden="true">F</div><div class="chat-bubble"><span class="chat-typing"><i></i><i></i><i></i></span></div></div>` : '');
+}
+
+function sessionListHtml(sessions) {
+  const active = state.chat.activeId;
+  return sessions.map((s) => `
+    <div class="chat-session ${s.id === active ? 'is-active' : ''}">
+      <button class="chat-session-main" type="button" data-chat-open="${esc(s.id)}">
+        <span class="chat-session-title">${esc(s.title || 'New chat')}</span>
+        <span class="chat-session-time">${esc(timeAgo(new Date(s.updatedAt || s.createdAt).toISOString()))}</span>
+      </button>
+      <button class="chat-session-act" type="button" data-chat-rename="${esc(s.id)}" aria-label="Rename conversation">✎</button>
+      <button class="chat-session-act" type="button" data-chat-del="${esc(s.id)}" aria-label="Delete conversation">×</button>
+    </div>`).join('') || '<p class="chat-sessions-empty">No conversations yet.</p>';
+}
+
+function viewAssistant() {
+  const session = activeSession();
+  const sessions = chatSessions();
+  const keySet = Boolean(state.assistant.key);
+  return `
+  <div class="view chat-view">
+    <div class="view-head">
+      <div>
+        <p class="eyebrow">Finanx Assistant</p>
+        <h1>Assistant</h1>
+        <p class="view-sub">${keySet ? `Answers come from ${esc(state.assistant.model)} on your own key.` : 'Running on cached data and on-device analysis. Add a key in settings for model-written answers.'}</p>
+      </div>
+      <div class="view-actions">
+        <button class="btn btn-sm btn-primary" id="chat-new" type="button">New chat</button>
+        <a class="btn btn-sm" href="#/settings">Settings</a>
+      </div>
+    </div>
+
+    <div class="chat-layout">
+      <aside class="chat-list" aria-label="Conversations">
+        <div class="chat-list-head"><span>Conversations</span><span class="panel-meta">${sessions.length}</span></div>
+        <div class="chat-sessions" id="chat-sessions">${sessionListHtml(sessions)}</div>
+      </aside>
+      <section class="chat-main">
+        <div class="chat-head">
+          <h2 id="chat-title">${esc(session?.title || 'New chat')}</h2>
+          <button class="btn btn-sm" id="chat-rename" type="button">Rename</button>
+        </div>
+        <div class="chat-log" id="chat-log" aria-live="polite">${chatLogHtml(session)}</div>
+        <form class="chat-form" id="chat-form">
+          <label class="sr-only" for="chat-input">Message</label>
+          <textarea class="input chat-input" id="chat-input" rows="2" placeholder="Ask about a stock, the market, or change a setting" ${state.chat.busy ? 'disabled' : ''}></textarea>
+          <button class="btn btn-primary" type="submit" id="chat-send" ${state.chat.busy ? 'disabled' : ''}>Send</button>
+        </form>
+        ${keySet ? '' : `<p class="chat-hint">No key yet. <a href="#/settings">Add a Z.AI key</a> for full replies; without one the assistant answers from cached data.</p>`}
+      </section>
+    </div>
+  </div>`;
+}
+
+
+function chatSystemPrompt() {
+  return [
+    'You are Finanx Assistant, embedded in a browser-based US equity research app.',
+    'Use the supplied snapshot and model output. Do not invent prices, dates or news.',
+    'Reply in markdown, under 200 words unless the user asks for depth. Write tickers as **$NVDA** so the app can link them.',
+    'Be direct about uncertainty. Never claim a setting changed unless the app reports it.',
+    '',
+    'Market context:',
+    briefingContext(),
+  ].join('\n');
+}
+
+function chatCachedLine() {
+  const rows = state.cacheRows || [];
+  return `Forecasts cached on this device: ${rows.length}. Watchlist: ${[...state.watch].join(', ') || 'empty'}.`;
+}
+
+function offlineReply(text) {
+  const f = briefingFacts();
+  const picks = f.picks.slice(0, 3).map((p) => `**$${p.symbol}** (score ${Math.round(p.score)}${Number.isFinite(p.exp21) ? `, 21-day expected ${fmtPct(p.exp21 * 100, 1)}` : ''})`);
+  const lower = text.toLowerCase();
+  if (/news|headline/.test(lower)) {
+    const items = newsItems().slice(0, 3);
+    return items.length
+      ? `Here is what the wires are carrying:\n\n${items.map((i) => `- [${i.title}](#/news/${i.id}) — ${i.publisher || 'source'}`).join('\n')}\n\nOpen any story for the full context and the companies involved.`
+      : 'No stories are loaded in this session yet. The news feed refreshes with the market snapshot.';
+  }
+  return [
+    `Running without a model key, so this is a read of the cached snapshot rather than a written answer.`,
+    ``,
+    `- ${f.spy ? `The ${f.spy.name} is ${fmtPct(f.spy.changePct)} at ${fmtIndex(f.spy.price)}` : 'Index data is loading'}, with ${f.b.advancers || 0} advancers against ${f.b.decliners || 0} decliners.`,
+    `- ${Math.round(f.b.above50dma || 0)}% of the universe sits above its 50-day average.`,
+    `- The ensemble currently favours ${picks.length ? picks.join(', ') : 'nothing strongly; rankings are still filling in'}.`,
+    ``,
+    chatCachedLine(),
+    ``,
+    `Add a Z.AI key in settings for full conversational answers.`,
+  ].join('\n');
+}
+
+function applyLocalIntent(text) {
+  const lower = text.toLowerCase();
+  const themeMatch = lower.match(/\b(light|dark)\b/);
+  if (themeMatch && /(mode|theme|appearance)/.test(lower)) {
+    const next = themeMatch[1];
+    if (next !== currentTheme()) {
+      document.documentElement.setAttribute('data-theme', next);
+      syncThemeChrome(next);
+      try { localStorage.setItem('finanx.theme', next); } catch { /* private mode */ }
+      refreshPalette();
+      $$('[data-theme-set]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.themeSet === next)));
+    }
+    return `Done — the app is now in ${next} mode.`;
+  }
+
+  if (/\b(pause|stop)\b/.test(lower) && /\b(scan|engine|index)/.test(lower)) {
+    engine.pause(true);
+    updateScanUI();
+    return 'Scan paused. Forecasts already cached stay available, and you can restart whenever you like.';
+  }
+  if (/\b(resume|unpause|restart|start)\b/.test(lower) && /\b(scan|engine|index)/.test(lower)) {
+    engine.pause(false);
+    updateScanUI();
+    return 'Scan resumed. The engine will keep working through the universe in the background.';
+  }
+
+  const add = text.match(/\b(?:add|star|watch)\s+\$?([A-Za-z]{1,5})\b/i);
+  if (add && /\b(watchlist|watch|track)\b/i.test(text)) {
+    const sym = add[1].toUpperCase();
+    if (!stock(sym)) return `I could not find **${sym}** in the scored universe, so nothing was added.`;
+    if (!state.watch.has(sym)) toggleWatch(sym);
+    return `**${sym}** is on your watchlist. Its page is [here](#/stock/${sym}) and it now feeds the For you section in Discover.`;
+  }
+  const remove = text.match(/\b(?:remove|unstar|drop|delete)\s+\$?([A-Za-z]{1,5})\b/i);
+  if (remove && /\b(watchlist|watch|track)\b/i.test(text)) {
+    const sym = remove[1].toUpperCase();
+    if (state.watch.has(sym)) toggleWatch(sym);
+    return `**${sym}** is off your watchlist.`;
+  }
+  return null;
+}
+
+function scrollChat() {
+  const log = $('#chat-log');
+  if (log) log.scrollTop = log.scrollHeight;
+}
+
+function renderChatPanels() {
+  const session = activeSession();
+  const log = $('#chat-log');
+  if (log) {
+    log.innerHTML = chatLogHtml(session);
+    scrollChat();
+  }
+  const title = $('#chat-title');
+  if (title && session) title.textContent = session.title || 'New chat';
+  const list = $('#chat-sessions');
+  if (list) list.innerHTML = sessionListHtml(chatSessions());
+  const send = $('#chat-send');
+  if (send) send.disabled = state.chat.busy;
+  const input = $('#chat-input');
+  if (input) input.disabled = state.chat.busy;
+}
+
+async function requestReply(session) {
+  state.chat.busy = true;
+  renderChatPanels();
+  const lastUser = [...session.messages].reverse().find((m) => m.role === 'user');
+  const intent = lastUser ? applyLocalIntent(lastUser.content) : null;
+  if (intent) {
+    session.messages.push({ role: 'assistant', content: intent });
+    state.chat.busy = false;
+    touchSession(session);
+    renderChatPanels();
+    return;
+  }
+  try {
+    if (!state.assistant.key) {
+      session.messages.push({ role: 'assistant', content: offlineReply(session.messages[session.messages.length - 1]?.content || '') });
+    } else {
+      const history = session.messages.slice(-14).map((m) => ({ role: m.role, content: m.content }));
+      const reply = await callZai({
+        key: state.assistant.key,
+        model: state.assistant.model,
+        messages: [{ role: 'system', content: chatSystemPrompt() }, ...history],
+      });
+      session.messages.push({ role: 'assistant', content: reply });
+    }
+  } catch (error) {
+    session.messages.push({
+      role: 'assistant',
+      content: `I could not reach Z.AI (${error.message}). Your conversation is saved, so you can try again with Regenerate. If the key was rejected, check it in settings.`,
+    });
+  } finally {
+    state.chat.busy = false;
+    touchSession(session);
+    renderChatPanels();
+  }
+}
+
+async function sendChat(raw) {
+  const text = (raw || '').trim();
+  if (!text || state.chat.busy) return;
+  const session = activeSession();
+  session.messages.push({ role: 'user', content: text });
+  if (session.messages.filter((m) => m.role === 'user').length === 1) {
+    session.title = text.length > 46 ? `${text.slice(0, 44)}…` : text;
+  }
+  touchSession(session);
+  renderChatPanels();
+  await requestReply(session);
+}
+
+function beginRename(id) {
+  const session = chatSessions().find((s) => s.id === id);
+  if (!session) return;
+  if (state.chat.activeId !== id) {
+    state.chat.activeId = id;
+    render();
+    return;
+  }
+  const title = $('#chat-title');
+  if (!title) return;
+  title.innerHTML = `<input class="input chat-title-input" id="chat-title-input" value="${esc(session.title || '')}" aria-label="Conversation name" />`;
+  const input = $('#chat-title-input');
+  input.focus();
+  input.select();
+  const save = () => {
+    const value = input.value.trim();
+    if (value) session.title = value;
+    touchSession(session);
+    renderChatPanels();
+  };
+  input.addEventListener('blur', save);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
+    if (e.key === 'Escape') { input.removeEventListener('blur', save); renderChatPanels(); }
+  });
+}
+
+function mountAssistant() {
+  if (!state.chat.activeId) activeSession();
+  renderChatPanels();
+
+  $('#chat-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const input = $('#chat-input');
+    if (!input) return;
+    const value = input.value;
+    input.value = '';
+    sendChat(value);
+  });
+
+  $('#chat-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      $('#chat-form')?.requestSubmit();
+    }
+  });
+
+  $('#chat-new')?.addEventListener('click', () => {
+    const session = newSession();
+    chatSessions().unshift(session);
+    state.chat.activeId = session.id;
+    saveSessions(chatSessions());
+    render();
+  });
+
+  $('#chat-rename')?.addEventListener('click', () => {
+    const session = activeSession({ create: false });
+    if (session) beginRename(session.id);
+  });
+
+  $('#chat-sessions')?.addEventListener('click', (e) => {
+    const open = e.target.closest('[data-chat-open]');
+    if (open) {
+      state.chat.activeId = open.dataset.chatOpen;
+      render();
+      return;
+    }
+    const rename = e.target.closest('[data-chat-rename]');
+    if (rename) {
+      beginRename(rename.dataset.chatRename);
+      return;
+    }
+    const del = e.target.closest('[data-chat-del]');
+    if (del) {
+      const id = del.dataset.chatDel;
+      state.chat.sessions = chatSessions().filter((s) => s.id !== id);
+      if (state.chat.activeId === id) state.chat.activeId = state.chat.sessions[0]?.id || null;
+      saveSessions(state.chat.sessions);
+      if (!state.chat.activeId) state.chat.activeId = activeSession().id;
+      render();
+    }
+  });
+
+  $('#chat-log')?.addEventListener('click', (e) => {
+    const suggest = e.target.closest('[data-chat-suggest]');
+    if (suggest) {
+      sendChat(suggest.dataset.chatSuggest);
+      return;
+    }
+    const copy = e.target.closest('[data-chat-copy]');
+    if (copy) {
+      const session = activeSession({ create: false });
+      const msg = session?.messages[Number(copy.dataset.chatCopy)];
+      if (msg && navigator.clipboard) navigator.clipboard.writeText(msg.content).then(() => toast('Copied to clipboard')).catch(() => {});
+      return;
+    }
+    const regen = e.target.closest('[data-chat-regen]');
+    if (regen) {
+      const session = activeSession({ create: false });
+      if (!session || state.chat.busy) return;
+      while (session.messages.length && session.messages[session.messages.length - 1].role === 'assistant') session.messages.pop();
+      if (!session.messages.length) return;
+      touchSession(session);
+      requestReply(session);
+      return;
+    }
+    const edit = e.target.closest('[data-chat-edit]');
+    if (edit) {
+      const session = activeSession({ create: false });
+      if (!session) return;
+      const index = Number(edit.dataset.chatEdit);
+      const msg = session.messages[index];
+      if (!msg) return;
+      const bubble = edit.closest('.chat-bubble');
+      bubble.innerHTML = `
+        <textarea class="input chat-edit" rows="3" aria-label="Edit message">${esc(msg.content)}</textarea>
+        <div class="chat-tools">
+          <button class="chat-tool" type="button" data-edit-save="1">Save and resend</button>
+          <button class="chat-tool" type="button" data-edit-cancel="1">Cancel</button>
+        </div>`;
+      const area = bubble.querySelector('.chat-edit');
+      area.focus();
+      bubble.querySelector('[data-edit-cancel]').addEventListener('click', () => renderChatPanels());
+      bubble.querySelector('[data-edit-save]').addEventListener('click', () => {
+        const value = area.value.trim();
+        if (!value) return;
+        session.messages[index].content = value;
+        session.messages = session.messages.slice(0, index + 1);
+        touchSession(session);
+        requestReply(session);
+      });
+    }
+  });
+
+  scrollChat();
+}
+
+function bindScanControls() {
+  $('#scan-pause')?.addEventListener('click', () => {
+    const next = !engine.status().paused;
+    engine.pause(next);
+    updateScanUI();
+    toast(next ? 'Scan paused' : 'Scan resumed');
+  });
+  $('#scan-restart')?.addEventListener('click', () => {
+    engine.hardReset();
+    updateScanUI();
+    toast('Scan restarted from a fresh batch');
+  });
+  updateScanUI();
+}
+
+function mountDiscover() {
+  bindScanControls();
+  const paint = () => {
+    const target = $('#disc-cache');
+    if (target) target.innerHTML = discoverCacheHtml();
+  };
+  loadCacheRows().then(paint);
+  clearInterval(state.discoverTimer);
+  state.discoverTimer = setInterval(() => { loadCacheRows().then(paint); }, 15000);
+}
+
+function mountNews() {
+  window.scrollTo({ top: 0 });
 }
 
 /* ------------------------------------------------------------------ */

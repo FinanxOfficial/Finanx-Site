@@ -40,6 +40,11 @@ export async function loadStatus() {
   return fetchJSON(`${DATA}status.json`, { bust: true });
 }
 
+export async function loadNews({ bust = false } = {}) {
+  const data = await fetchJSON(`${DATA}news.json`, { bust, timeout: 9000 });
+  return Array.isArray(data.items) ? data : { items: [], generatedAt: null };
+}
+
 export async function loadFundamentals({ bust = false } = {}) {
   const data = await fetchJSON(`${DATA}fundamentals.json`, { bust });
   return data.profiles || {};

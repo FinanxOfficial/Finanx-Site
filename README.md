@@ -6,11 +6,14 @@ Research tool only. Not investment advice.
 
 ## What it does
 
-- **Markets** — index strip, breadth, sector rotation, live recommendations and movers, all derived from the same snapshot.
+- **Markets** — an assistant briefing for the session, index strip, breadth, sector rotation, headlines, live recommendations and movers from one snapshot.
+- **Discover** — scan controls, the names indexed most recently, recommended and opportunistic setups, watchlist-driven ideas, and news.
 - **Screener** — the whole universe ranked by a 0–100 ensemble score, with signal, 30-day expected move, confidence and one-year return.
-- **Forecast lab** — a 90-day projection with an empirical 80% cone, per-horizon expected moves, ensemble weights, feature drivers and a held-out backtest.
+- **Stock pages** — price action, a 90-day projection with an empirical 80% cone, per-horizon moves, ensemble weights, feature drivers, a held-out backtest, statistics and peers.
+- **News** — publisher stories with pictures, attribution and links to the original article, plus the companies involved.
+- **Assistant** — a chat with saved sessions, market context and optional model-written answers through your own Z.AI key.
 - **Watchlist** — starred names with aggregate stats, stored on the device.
-- **How it works** — the model, the feature set, the validation method and the adaptive loop, in plain language.
+- **Settings and legal** — cache preview, assistant key, theme, dedicated About, Terms and Privacy pages.
 
 ## Architecture
 
@@ -23,7 +26,7 @@ yfinance ──► GitHub Actions ──► JSON snapshots ──► GitHub Page
                                                               Engine loop ─┴─ continuous ranking
 ```
 
-There is no server and no API key. The browser downloads price history once per symbol and fits the models locally, so scoring a ticker costs no network round trip and no inference bill.
+There is no Finanx server and no Finanx account. The browser downloads price history once per symbol and fits the models locally, so scoring a ticker costs no network round trip and no inference bill. The optional assistant key is yours, stored on your device, and only ever sent to Z.AI.
 
 | Layer | Choice | Why |
 | --- | --- | --- |
