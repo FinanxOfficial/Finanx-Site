@@ -286,3 +286,95 @@ a.url-link { white-space: nowrap; display: inline-block; max-width: 100%; overfl
 @media (min-width: 900px) {
   .view > .blk > .card-list, .view > .blk > .news-list { max-width: 680px; }
 }
+
+/* ==========================================================================
+   Swiss modernism, flat. Overrides the layer above: no shadows, no radii on
+   containers, hairline rules, strict left alignment, high contrast.
+   ========================================================================== */
+:root {
+  --bg: #0f0f10; --surface: #0f0f10; --surface-2: #0f0f10; --surface-offset: #18181a; --surface-raised: #0f0f10;
+  --text: #f4f4f2; --text-muted: #b4b4b0; --text-faint: #8d8d89;
+  --divider: rgba(255,255,255,0.16); --border: rgba(255,255,255,0.22);
+  --faint: rgba(255,255,255,0.16); --faint-2: rgba(255,255,255,0.08);
+  --neo-out: none; --neo-out-sm: none; --neo-in: none;
+  --radius-sm: 0; --radius-md: 0; --radius-lg: 0; --radius-xl: 0; --radius-full: 0;
+  --primary: #ff4b2b; --primary-hover: #ff6a4f; --on-primary: #ffffff;
+  --up: #2fbf8a; --down: #ff5a5f;
+  --topbar-bg: rgba(15,15,16,0.94); --tabbar-bg: rgba(15,15,16,0.98);
+}
+html[data-theme='light'] {
+  --bg: #ffffff; --surface: #ffffff; --surface-2: #ffffff; --surface-offset: #f1f1ef; --surface-raised: #ffffff;
+  --text: #111111; --text-muted: #4a4a48; --text-faint: #75756f;
+  --divider: rgba(0,0,0,0.85); --border: rgba(0,0,0,0.2);
+  --faint: rgba(0,0,0,0.85); --faint-2: rgba(0,0,0,0.12);
+  --primary: #e5321a; --primary-hover: #c22712; --on-primary: #ffffff;
+  --up: #0b7a55; --down: #c8202b;
+  --topbar-bg: rgba(255,255,255,0.95); --tabbar-bg: rgba(255,255,255,0.98); --row-hover: rgba(0,0,0,0.04);
+}
+* { border-radius: 0 !important; }
+.pulse-dot, .scan-track, .scan-track i, .switch, .switch::before, .switch::after, .bar-track, .bar-fill, .live-pill .pulse-dot { border-radius: 99px !important; }
+html, body { font-family: var(--font-body); }
+h1 { font-size: clamp(2rem, 1.5rem + 2.4vw, 3.25rem); font-weight: 700; letter-spacing: -0.035em; line-height: 1; margin-bottom: var(--space-8); }
+h2 { font-size: var(--text-lg); font-weight: 700; letter-spacing: -0.02em; }
+h3, .sub-h { font-size: var(--text-xs); font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-muted); }
+
+/* Shell: flat, ruled */
+.rail { border-right: 1px solid var(--divider); }
+.topbar { border-bottom: 1px solid var(--divider); }
+.tabbar { border-top: 1px solid var(--divider); }
+.rail-link, .tab { box-shadow: none !important; background: transparent !important; }
+.rail-link[aria-current='page'] { color: var(--text); box-shadow: inset 3px 0 0 var(--primary) !important; }
+.tab[aria-current='page'] { color: var(--text); }
+.icon-btn, .search-trigger { background: transparent; box-shadow: none; border: 1px solid var(--border); }
+.rail-status { border: 0; padding-inline: 0; }
+
+/* Sections: strong rules */
+.blk { padding-block: var(--space-6); }
+hr.div { height: 1px; background: var(--faint); }
+hr.mini-div { width: 100%; margin: var(--space-4) 0; background: var(--faint-2); height: 1px; }
+.blk-head { align-items: baseline; margin-bottom: var(--space-4); }
+.blk-head h2 { font-size: var(--text-xl); letter-spacing: -0.03em; }
+.open-link { color: var(--text); text-decoration: underline; text-underline-offset: 4px; text-decoration-thickness: 1px; }
+.open-link:hover { color: var(--primary); }
+
+/* Standard card: no box, just a list row block */
+.stock-card { background: transparent; box-shadow: none; border: 0; overflow: visible; }
+.sc-main { padding: 0; }
+.sc-top { padding-right: 40px; }
+.sc-sym { font-size: var(--text-xl); font-weight: 700; letter-spacing: -0.03em; }
+.sc-name { color: var(--text-muted); }
+.sc-price { font-size: var(--text-lg); font-weight: 600; }
+.pc { height: 80px; }
+.pc-hist { stroke: var(--text); stroke-width: 1.4; }
+.pc-band { opacity: 0.12; }
+.pc-now { stroke: var(--text-faint); }
+.sc-foot { gap: 4px 18px; color: var(--text-faint); }
+.sc-foot b { color: var(--text); }
+.sc-foot b.up { color: var(--up); } .sc-foot b.down { color: var(--down); }
+.hold-btn { top: 0; right: 0; width: 30px; height: 30px; background: transparent; box-shadow: none; border: 1px solid var(--text); color: var(--text); }
+.hold-btn[aria-pressed='true'] { background: var(--text); color: var(--bg); border-color: var(--text); }
+
+/* Controls: flat, outlined */
+.btn, .chip-btn, .qa, .sg-rec { background: transparent; box-shadow: none; border: 1px solid var(--text); color: var(--text); padding: 7px 14px; }
+.btn:hover, .qa:hover, .sg-rec:hover { background: var(--text); color: var(--bg); }
+.btn-primary { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+.btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); color: var(--on-primary); }
+.qa-quiet { border-color: var(--border); color: var(--text-muted); }
+.input, input, textarea, select, .select { background: transparent !important; box-shadow: none !important; border: 0 !important; border-bottom: 1px solid var(--text) !important; padding: 9px 2px; }
+.input:focus, input:focus, select:focus { outline: 0; border-bottom-color: var(--primary) !important; }
+.seg, .segmented { box-shadow: none; border: 1px solid var(--text); padding: 0; gap: 0; background: transparent; }
+.seg button, .segmented button { padding: 6px 14px; color: var(--text); background: transparent; box-shadow: none; }
+.seg button[aria-pressed='true'], .segmented button[aria-pressed='true'] { background: var(--text); color: var(--bg); box-shadow: none; }
+.bar-track { box-shadow: none; background: var(--faint-2); height: 6px; }
+.nr-media { box-shadow: none; }
+.sheet { box-shadow: none; border: 1px solid var(--text); }
+.sheet-backdrop { background: rgba(0,0,0,0.55); }
+.toast, .search-dialog { box-shadow: none; border: 1px solid var(--text); }
+.suggest + .suggest { border-top: 1px solid var(--faint-2); }
+.sg-label { letter-spacing: 0.08em; }
+.chat-composer, .chat-box { box-shadow: none; border: 1px solid var(--text); }
+.chat-msg.is-user .chat-bubble { box-shadow: none; border: 0; background: var(--surface-offset); padding: 10px 14px; }
+.chat-session.is-active { box-shadow: inset 3px 0 0 var(--primary); background: transparent; }
+.chat-list { border-right: 1px solid var(--faint-2); }
+.ticker-link, a.ticker-link { color: var(--text); text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
+a.md-link { color: var(--text); }
