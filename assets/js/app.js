@@ -3391,9 +3391,10 @@ function registerServiceWorker() {
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (controlled) window.location.reload();
   });
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
-  });
+  const register = () => navigator.serviceWorker.register('sw.js').catch(() => {});
+  // Boot is async, so the load event has usually fired already.
+  if (document.readyState === 'complete') register();
+  else window.addEventListener('load', register, { once: true });
 }
 
 /* ------------------------------------------------------------------ */
