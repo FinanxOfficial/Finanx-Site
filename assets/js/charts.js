@@ -85,6 +85,7 @@ export function createChart(container, config) {
   const canvas = document.createElement('canvas');
   canvas.className = 'chart-canvas';
   canvas.style.height = config.height + 'px';
+  if (config.fill) { canvas.style.position = 'absolute'; canvas.style.inset = '0'; }
   canvas.setAttribute('role', 'img');
   canvas.setAttribute('aria-label', config.label || 'Price chart');
   container.innerHTML = '';
@@ -103,10 +104,11 @@ export function createChart(container, config) {
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = container.clientWidth || 600;
-    const h = config.height;
+    const h = config.fill ? (container.clientHeight || config.height) : config.height;
     canvas.width = Math.round(w * dpr);
     canvas.height = Math.round(h * dpr);
     canvas.style.width = '100%';
+    if (config.fill) canvas.style.height = h + 'px';
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     state.w = w;
     state.h = h;

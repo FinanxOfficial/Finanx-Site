@@ -27,7 +27,7 @@ const TTL_MS = 12 * 60 * 60 * 1000; // a forecast expires after 12 hours
 const RETRY_BASE = 20000;         // first retry after a failed forecast
 const PARK_AFTER = 3;             // failures before a name is parked for an hour
 const DRIFT_SWEEP = 90_000;       // how often to re-check prices against forecasts
-const DISCOVERY_POLL = 120_000;   // how often to ask for a fresh batch of names
+const DISCOVERY_POLL = 30_000;    // how often to ask for a fresh batch of names
 const REFILL_AT = 8;              // top the queue back up when it runs this low
 
 let symbolsFn = () => [];
@@ -142,7 +142,9 @@ function rebuildQueue() {
     const seen = lastRun.get(sym);
     if (seen === undefined || Date.now() - seen > TTL_MS) due.push(sym);
   }
-  const source = due.length ? due : names.filter((sym) => !parked(sym));
+  // Only names that are unforecasted or expired belong in the queue. Fresh
+  // forecasts are left alone until their twelve hours run out.
+  const source = due;
   source.sort((a, b) => priorityOf(a) - priorityOf(b));
   queue.length = 0;
   queue.push(...source.slice(0, BATCH_SIZE));

@@ -19,3 +19,9 @@
 - Opening a ticker jumps it to the front of the queue.
 - Pause and resume from Discover or ask the Assistant.
 - Status reads "N tickers forecast, up to date", "Refreshing forecasts, N left" or "Scan paused".
+
+## Batches and expiry
+- The queue holds names that are unforecasted or expired, 200 at a time, unforecasted first and then the stalest.
+- Fresh forecasts are never re-queued. A forecast joins the list again only when its 12 hours run out or its price drifts too far.
+- New market snapshots do not reset forecasts. Names added to the universe by the pipeline are picked up automatically.
+- When everything is forecast and nothing has expired, the engine idles and keeps checking for new names and expiries.

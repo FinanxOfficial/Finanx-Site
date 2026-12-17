@@ -5,7 +5,7 @@ import {
 } from './ui.js';
 import {
   loadIndex, loadFundamentals, loadStatus, loadHistory, analyzeSymbol, cachedAnalysis,
-  getHistory, scanUniverse, resetCaches, hydrateAnalyses, loadNews,
+  getHistory, scanUniverse, resetCaches, resetHistoryCache, hydrateAnalyses, loadNews,
 } from './api.js';
 import { createChart, sparkline, gaugeSvg, refreshPalette } from './charts.js';
 import { patch } from './patch.js';
@@ -364,8 +364,10 @@ function startPolling() {
       if (state.index && status.generatedAt && status.generatedAt !== state.index.generatedAt) {
         const fresh = await loadIndex({ bust: true });
         state.index = fresh;
-        resetCaches();
-        engine.invalidate(fresh.generatedAt);
+        // Forecasts keep their own twelve-hour lifetime. The engine picks up new
+        // names and expired forecasts on its own, so a fresh snapshot no longer
+        // throws away work that is still valid.
+        resetHistoryCache();
         softRender();
         updateLiveMeta();
         toast('New market snapshot applied');
@@ -716,7 +718,7 @@ function viewMarkets() {
     </div>
 
     <div class="layout-split">
-      <section class="panel" aria-labelledby="pulse-title">
+      <section class="panel panel-fill" aria-labelledby="pulse-title">
         <div class="panel-head">
           <h3 id="pulse-title">Market pulse · SPY</h3>
           <div class="segmented" role="group" aria-label="Chart range">
@@ -1893,6 +1895,7 @@ async function mountPriceChart(containerId, symbol, { withForecast = false, show
       overlays,
       forecast,
       height: el.clientHeight || 300,
+      fill: containerId === 'market-chart',
       type: slice.close.length <= 70 ? 'candle' : 'line',
       label: `${symbol} price chart`,
       onHover: (payload, x, y) => showTooltip(priceTooltip(payload), x, y),

@@ -289,6 +289,59 @@ def discover_from_screeners(limit_per_query=50):
     return found
 
 
+LISTING_URLS = (
+    "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt",
+    "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt",
+)
+LISTING_SKIP = re.compile(
+    r"warrant|right|unit|preferred|depositary|notes|debenture|trust|fund|etf|acquisition|"
+    r"spac|% |due \d{4}", re.I,
+)
+LISTING_BATCH = 200
+
+
+def discover_from_listings(known, limit=LISTING_BATCH):
+    """The next batch of listed US common stocks that are not yet scanned.
+
+    Reads the public Nasdaq Trader symbol directories and returns up to
+    `limit` names the universe has never held. Each full run therefore widens
+    the scan by one batch; names are picked in a stable hashed order so the
+    batches are not simply alphabetical.
+    """
+    import hashlib
+
+    candidates = {}
+    for url in LISTING_URLS:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                text = resp.read().decode("utf-8", "ignore")
+        except Exception as exc:  # pragma: no cover - network
+            print(f"  listing {url} unavailable: {exc}", file=sys.stderr)
+            continue
+        lines = text.splitlines()
+        if not lines:
+            continue
+        header = lines[0].split("|")
+        col = {name: i for i, name in enumerate(header)}
+        sym_col = col.get("Symbol", col.get("ACT Symbol", 0))
+        for line in lines[1:]:
+            parts = line.split("|")
+            if len(parts) < len(header) or parts[0].startswith("File Creation"):
+                continue
+            sym = parts[sym_col].strip().upper()
+            name = parts[col.get("Security Name", 1)].strip()
+            if parts[col.get("ETF", -1)] != "N" or parts[col.get("Test Issue", -1)] != "N":
+                continue
+            if "Financial Status" in col and parts[col["Financial Status"]] not in ("N", ""):
+                continue
+            if not valid_symbol(sym) or sym in known or LISTING_SKIP.search(name):
+                continue
+            candidates[sym] = {"symbol": sym, "name": name.split(" - ")[0].replace(" Common Stock", "").strip(), "sector": None, "source": "listing"}
+    ordered = sorted(candidates, key=lambda s: hashlib.sha1(s.encode()).hexdigest())
+    return {sym: candidates[sym] for sym in ordered[:limit]}
+
+
 try:
     from name_hints import hinted_name
 except ImportError:  # pragma: no cover - direct import path
@@ -334,6 +387,12 @@ def resolve_universe(discover=True, log=print):
                 universe[sym] = meta
                 added += 1
         log(f"  screener discovery: {len(fresh)} seen, {added} new")
+        batch = discover_from_listings(set(universe))
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for sym, meta in batch.items():
+            meta["discoveredAt"] = stamp
+            universe[sym] = meta
+        log(f"  listing batch: {len(batch)} new names")
 
     # Only keep symbols that look like tradeable common stock tickers.
     universe = {sym: meta for sym, meta in universe.items() if valid_symbol(sym)}

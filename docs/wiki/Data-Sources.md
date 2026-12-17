@@ -4,6 +4,7 @@
 | --- | --- |
 | Prices, quotes, volume, fundamentals | yfinance, which reads Yahoo Finance |
 | Index membership | Live S&P 500 and Nasdaq-100 tables |
+| Listing batches | Nasdaq Trader symbol directories: 200 new common stocks per full run, admitted only if price is at least 2 and 30-day average volume at least 150,000 |
 | Extra names | Yahoo screeners: most active, gainers, losers, filtered for price and liquidity |
 | News | RSS: MarketWatch, Fortune, New York Times Business |
 | Assistant | Z.AI free model, or the provider you connect |

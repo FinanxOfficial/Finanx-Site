@@ -923,8 +923,9 @@ a, button, input, [role='button'] {
    ========================================================================== */
 
 @media (max-width: 1240px) {
-  .index-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .index-card:nth-child(4), .index-card:nth-child(5) { display: block; }
+  .index-strip { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .index-card { grid-column: span 2; }
+  .index-card:nth-child(n+4) { grid-column: span 3; }
 }
 
 @media (max-width: 1080px) {
@@ -939,6 +940,8 @@ a, button, input, [role='button'] {
 @media (max-width: 920px) {
   .layout-split, .layout-split-even { grid-template-columns: minmax(0, 1fr); }
   .index-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .index-card, .index-card:nth-child(n+4) { grid-column: auto; }
+  .index-card:last-child { grid-column: 1 / -1; }
 }
 
 @media (max-width: 720px) {
@@ -969,6 +972,7 @@ a, button, input, [role='button'] {
 
 @media (max-width: 460px) {
   .index-strip { grid-template-columns: minmax(0, 1fr); }
+  .index-card:last-child { grid-column: auto; }
   .index-card { display: grid; grid-template-columns: minmax(0, 1fr) 76px; align-items: center; }
   .index-card .spark { grid-column: 2; grid-row: 1 / span 2; margin-top: 0; height: 40px; }
   .index-card .row { display: flex; justify-content: flex-start; gap: 6px; }
@@ -1046,7 +1050,12 @@ a, button, input, [role='button'] {
 /* Market pulse fills the column on wide screens so the chart row and the
    breadth/sector stack finish at the same height. */
 #market-chart { min-height: 280px; }
-@media (min-width: 981px) { #market-chart { min-height: 470px; } }
+@media (min-width: 981px) {
+  .layout-split:has(.panel-fill) { align-items: stretch; }
+  .panel-fill { display: flex; flex-direction: column; }
+  .panel-fill > .chart-wrap { flex: 1 1 auto; min-height: 420px; }
+  #market-chart { min-height: 420px; }
+}
 
 /* ==========================================================================
    Themes — dark by default, light on request.

@@ -191,6 +191,11 @@ export function getHistory(symbol) {
   return historyCache.get(symbol) || null;
 }
 
+/** Drop only downloaded price history so expired forecasts refit on fresh bars. */
+export function resetHistoryCache() {
+  historyCache.clear();
+}
+
 export function resetCaches() {
   historyCache.clear();
   analysisCache.clear();

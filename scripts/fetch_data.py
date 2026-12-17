@@ -384,6 +384,7 @@ def main():
             "sector": meta.get("sector"),
             "kind": "stock",
             "discoveredAt": meta.get("discoveredAt"),
+            "source": meta.get("source"),
         }
         for sym, meta in universe.items()
     }
@@ -405,6 +406,13 @@ def main():
         if df is None:
             continue
         quotes[sym] = summarize(df, meta)
+        # Names from the exchange listings are admitted only when they trade
+        # like a real, liquid stock; the rest stay in the registry unscanned.
+        if meta.get("source") == "listing":
+            q = quotes[sym]
+            if not (q.get("price") or 0) >= 2 or not (q.get("avgVolume") or 0) >= 150_000:
+                del quotes[sym]
+                continue
         if lite:
             continue
         hist = {
