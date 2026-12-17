@@ -11,9 +11,9 @@ Research tool only. Not investment advice.
 - **Screener** — the whole universe ranked by a 0–100 ensemble score, with signal, 30-day expected move, confidence and one-year return.
 - **Stock pages** — price action, a 90-day projection with an empirical 80% cone, per-horizon moves, ensemble weights, feature drivers, a held-out backtest, statistics and peers.
 - **News** — publisher stories with pictures, attribution and links to the original article, plus the companies involved.
-- **Assistant** — a chat with saved sessions, market context and optional model-written answers through your own Z.AI key.
+- **Assistant** — a chat with saved sessions, market context and model-written answers through Z.AI's free tier.
 - **Watchlist** — starred names with aggregate stats, stored on the device.
-- **Settings and legal** — cache preview, assistant key, theme, dedicated About, Terms and Privacy pages.
+- **Settings and legal** — cache preview, theme, dedicated About, Terms and Privacy pages.
 
 ## Architecture
 
@@ -26,7 +26,7 @@ yfinance ──► GitHub Actions ──► JSON snapshots ──► GitHub Page
                                                               Engine loop ─┴─ continuous ranking
 ```
 
-There is no Finanx server and no Finanx account. The browser downloads price history once per symbol and fits the models locally, so scoring a ticker costs no network round trip and no inference bill. The optional assistant key is yours, stored on your device, and only ever sent to Z.AI.
+There is no Finanx server and no Finanx account. The browser downloads price history once per symbol and fits the models locally, so scoring a ticker costs no network round trip and no inference bill. Assistant calls go straight from the browser to Z.AI with the shared key in `assets/js/config.js`.
 
 | Layer | Choice | Why |
 | --- | --- | --- |

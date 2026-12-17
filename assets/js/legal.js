@@ -29,11 +29,11 @@ export const PRIVACY = `
   <p class="lede">Finanx has no accounts and no server of its own. This page explains what is stored, where it lives, and what leaves your device.</p>
 
   <h2>What stays on your device</h2>
-  <p>Your watchlist, colour theme and assistant API key are kept in browser storage. Cached forecasts live in IndexedDB, and assistant conversations are kept in local storage. None of it is uploaded, and none of it is readable by anyone else using this browser profile.</p>
+  <p>Your watchlist, colour theme, cached forecasts and assistant conversations are kept in browser storage on this device. None of it is uploaded, and none of it is readable by anyone else using this browser profile.</p>
   <p>Clearing site data, or using the clear controls in Settings, removes everything the app has stored. Uninstalling the progressive web app also removes its caches.</p>
 
   <h2>What leaves your device</h2>
-  <p>Market data, news and the application files are requested from GitHub Pages, which may log the IP address and user agent of any request as part of normal web hosting. If you add a Z.AI key and use the assistant, your messages and the market context included with them are sent directly from your browser to Z.AI under their terms. The key is never sent anywhere else and is not stored in the published site.</p>
+  <p>Market data, news and the application files are requested from GitHub Pages, which may log the IP address and user agent of any request as part of normal web hosting. When you send an assistant message, that message and the market context included with it are sent directly from your browser to Z.AI under their terms. Conversations are otherwise local, and nothing else about you is transmitted.</p>
 
   <h2>What is not collected</h2>
   <p>There are no analytics, advertising or tracking scripts, no cookies set by Finanx for measurement, and no fingerprinting. The app does not ask for your name, email address or any financial account details.</p>

@@ -15,11 +15,7 @@ import { ABOUT, PRIVACY, TERMS, UPDATED } from './legal.js';
 import {
   newSession, loadSessions, saveSessions, renderMarkdown, callZai, DEFAULT_MODEL,
 } from './chat.js';
-
-/* The assistant key is a secret: it stays in local storage, never a cookie. */
-function readStoredKey() {
-  try { return localStorage.getItem('finanx.zai.key') || ''; } catch { return ''; }
-}
+import { ZAI_KEY, ZAI_MODEL } from './config.js';
 
 const state = {
   index: null,
@@ -37,7 +33,7 @@ const state = {
   news: null,
   discoveredMax: 0,
   chat: { sessions: [], activeId: null, busy: false, editing: null },
-  assistant: { key: readStoredKey(), model: DEFAULT_MODEL },
+  assistant: { key: ZAI_KEY, model: ZAI_MODEL || DEFAULT_MODEL },
   charts: [],
   loadToken: 0,
 };
@@ -1239,20 +1235,12 @@ function viewSettings() {
     </section>
 
     <section class="panel" style="margin-bottom:var(--space-5)">
-      <div class="panel-head"><h2>Finanx Assistant</h2><span class="panel-meta">${keySet ? 'key saved on this device' : 'no key yet'}</span></div>
+      <div class="panel-head"><h2>Finanx Assistant</h2><span class="panel-meta">${keySet ? 'included' : 'cached data only'}</span></div>
       <div class="panel-body">
-        <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-4)">The assistant writes briefings and answers questions with Z.AI. Paste a key below and it is kept in this browser only, never in the published site. Without a key the assistant still reads the market and replies from cached data.</p>
-        <div class="field-row">
-          <label class="field">
-            <span>Z.AI API key</span>
-            <input class="input" id="zai-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your key" value="${esc(state.assistant.key)}" />
-          </label>
-        </div>
-        <p class="scan-status" data-note style="margin-top:var(--space-3)">Answers come from <b>${esc(state.assistant.model)}</b>, the free Z.AI tier, so nothing is billed to your account.</p>
-        <div style="display:flex;flex-wrap:wrap;gap:var(--space-2);margin-top:var(--space-4)">
-          <button class="btn btn-sm btn-primary" id="zai-save" type="button">Save key</button>
-          <button class="btn btn-sm" id="zai-clear" type="button">Remove key</button>
-          <a class="btn btn-sm" href="#/assistant">Open assistant</a>
+        <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-2)">${keySet ? `Briefings and chat are included: answers come from Z.AI's free <b>${esc(state.assistant.model)}</b> model, with nothing to set up and nothing billed to you.` : 'Model answers are off in this build, so the assistant reads the market and replies from cached data. Nothing to set up either way.'}</p>
+        <p class="scan-status" data-note style="margin-bottom:var(--space-4)">Every answer is built from the market snapshot and your cached forecasts on this device. Without a connection the assistant keeps replying from that same data.</p>
+        <div style="display:flex;flex-wrap:wrap;gap:var(--space-2)">
+          <a class="btn btn-sm btn-primary" href="#/assistant">Open assistant</a>
         </div>
       </div>
     </section>
@@ -1399,23 +1387,6 @@ function mountSettings() {
     state.cacheRows = [];
     renderCacheTable({ preview: true });
     toast('Cached forecasts cleared from this device');
-  });
-
-  $('#zai-save')?.addEventListener('click', () => {
-    const key = $('#zai-key')?.value.trim() || '';
-    state.assistant.key = key;
-    state.assistant.model = DEFAULT_MODEL;
-    try { localStorage.setItem('finanx.zai.key', key); } catch { /* storage blocked: session only */ }
-    render();
-    toast(key ? 'Assistant key saved on this device' : 'Key cleared');
-  });
-
-  $('#zai-clear')?.addEventListener('click', () => {
-    state.assistant.key = '';
-    try { localStorage.removeItem('finanx.zai.key'); } catch { /* ignore */ }
-    const field = $('#zai-key');
-    if (field) field.value = '';
-    toast('Assistant key removed');
   });
 
   loadCacheRows();
@@ -2074,7 +2045,7 @@ function briefingPanelHtml() {
     <div class="panel-body brief-body" id="brief-body">${renderMarkdown(briefingText())}</div>
     <div class="panel-foot">
       <a class="btn btn-sm btn-primary" href="#/assistant">Open assistant</a>
-      ${state.assistant.key ? `<button class="btn btn-sm" id="brief-refresh" type="button">Rewrite with AI</button>` : `<a class="btn btn-sm" href="#/settings">Add a key for AI briefings</a>`}
+      ${state.assistant.key ? `<button class="btn btn-sm" id="brief-refresh" type="button">Rewrite with AI</button>` : `<a class="btn btn-sm" href="#/assistant">Open assistant</a>`}
     </div>
   </section>`;
 }
@@ -2388,7 +2359,7 @@ function viewAssistant() {
       <div>
         <p class="eyebrow">Finanx Assistant</p>
         <h1>Assistant</h1>
-        <p class="view-sub">${keySet ? `Answers come from ${esc(state.assistant.model)} on your own key.` : 'Running on cached data and on-device analysis. Add a key in settings for model-written answers.'}</p>
+        <p class="view-sub">${keySet ? `Answers come from ${esc(state.assistant.model)}, included with Finanx.` : 'Running on cached data and on-device analysis. Model answers switch on with a shared key.'}</p>
       </div>
       <div class="view-actions">
         <button class="btn btn-sm btn-primary" id="chat-new" type="button">New chat</button>
@@ -2412,7 +2383,7 @@ function viewAssistant() {
           <textarea class="input chat-input" id="chat-input" rows="2" placeholder="Ask about a stock, the market, or change a setting" ${state.chat.busy ? 'disabled' : ''}></textarea>
           <button class="btn btn-primary" type="submit" id="chat-send" ${state.chat.busy ? 'disabled' : ''}>Send</button>
         </form>
-        ${keySet ? '' : `<p class="chat-hint">No key yet. <a href="#/settings">Add a Z.AI key</a> for full replies; without one the assistant answers from cached data.</p>`}
+        ${keySet ? '' : `<p class="chat-hint">Model answers are off for this build, so replies come from cached data and on-device analysis.</p>`}
       </section>
     </div>
   </div>`;

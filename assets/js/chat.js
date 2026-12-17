@@ -1,9 +1,9 @@
 /**
  * Assistant storage, message rendering and the Z.AI transport.
  *
- * Conversations never leave this device unless you add a key and send a
- * message, in which case the browser talks to Z.AI directly. The key lives in
- * local storage and is never part of the published bundle.
+ * Conversations stay on this device except when a message is sent, in which
+ * case the browser talks to Z.AI directly. The shared key is read from the
+ * site config.
  */
 
 const SESSION_KEY = 'finanx.chats.v2';
