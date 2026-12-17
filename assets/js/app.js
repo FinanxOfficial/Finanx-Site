@@ -43,7 +43,7 @@ async function askZai({ messages, timeout = 45000, thinking = 'auto' }) {
         lastError = error;
         const retryable = /429|overloaded|1305|fetch|network|cors/i.test(error.message || '');
         if (!retryable || attempt === 2) break;
-        await new Promise((resolve) => setTimeout(resolve, 700 * (attempt + 1)));
+        await new Promise((resolve) => setTimeout(resolve, 900 * (attempt + 1) + Math.random() * 400));
       }
     }
   }
