@@ -6,9 +6,8 @@ Research tool only. Not investment advice.
 
 ## What it does
 
-- **Markets** — an assistant briefing for the session, index strip, breadth, sector rotation, headlines, live recommendations and movers from one snapshot.
+- **Markets** — one scrolling page with a jump menu: daily brief, news, today's market, live recommendations and movers.
 - **Discover** — scan controls, the names indexed most recently, recommended and opportunistic setups, watchlist-driven ideas, and news.
-- **Screener** — the whole universe ranked by a 0–100 ensemble score, with signal, 30-day expected move, confidence and one-year return.
 - **Stock pages** — price action, a 90-day projection with an empirical 80% cone, per-horizon moves, ensemble weights, feature drivers, a held-out backtest, statistics and peers.
 - **News** — publisher stories with pictures, attribution and links to the original article, plus the companies involved.
 - **Assistant** — a chat with saved sessions, market context and model-written answers through Z.AI's free tier.

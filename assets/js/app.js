@@ -63,11 +63,10 @@ const state = {
   range: '6M',
   fcSymbol: null,
   lastNav: 'markets',
-  screener: { sort: 'score', dir: 'desc', sector: 'all', signal: 'all', q: '', limit: 120 },
   timers: [],
   settings: { q: '', limit: 40 },
   cacheRows: null,
-  discoverTab: 'foryou',
+  spy: {},
   briefBusy: false,
   briefRetryAt: 0,
   news: null,
@@ -154,13 +153,12 @@ function startEngine() {
     if (type === 'status') { updateScanUI(); return; }
     if (type === 'rank') {
       if (state.route.name === 'markets') refreshMarketLists();
-      if (state.route.name === 'screener') debouncedStreamRefresh();
       return;
     }
     if (type === 'result') {
       const { symbol } = payload;
       updateScanUI();
-      if (['markets', 'screener', 'watchlist', 'discover'].includes(state.route.name)) {
+      if (['markets', 'watchlist', 'discover'].includes(state.route.name)) {
         debouncedStreamRefresh();
       }
       if (state.route.name === 'stock' && state.route.param === symbol) {
@@ -222,7 +220,6 @@ function allowReorder(key, ms) {
 }
 
 const debouncedStreamRefresh = streamScheduler(() => {
-  if (state.route.name === 'screener') refreshScreenerRows();
   if (state.route.name === 'markets') refreshMarketLists();
   if (state.route.name === 'watchlist') refreshWatchlist();
   if (state.route.name === 'discover') softRender();
@@ -261,16 +258,19 @@ function updateScanUI() {
   const done = Math.max(status.processed || 0, status.scanned || 0);
   const pct = status.universe ? Math.min(100, Math.round((done / status.universe) * 100)) : 0;
   const warming = status.running && done < status.universe;
+  const working = status.queued > 0 || status.inFlight > 0;
   $$('[data-scan-text]').forEach((el) => {
-    el.textContent = warming
-      ? `Forecasting ${fmtNumber(done)}/${fmtNumber(status.universe)}`
-      : status.running
-        ? `Rescanning · pass ${fmtNumber(status.batchIndex)}`
-        : `${fmtNumber(status.universe)} tickers forecast`;
+    el.textContent = status.paused
+      ? 'Scan paused'
+      : warming
+        ? `Forecasting ${fmtNumber(done)}/${fmtNumber(status.universe)}`
+        : working
+          ? `Refreshing forecasts · ${fmtNumber(status.queued + status.inFlight)} left`
+          : `${fmtNumber(status.universe)} tickers forecast · up to date`;
   });
-  $$('[data-scan-bar]').forEach((el) => { el.style.width = `${status.running ? pct : 100}%`; });
+  $$('[data-scan-bar]').forEach((el) => { el.style.width = `${warming ? pct : 100}%`; });
   const chip = $('#scan-chip');
-  if (chip) chip.textContent = status.running ? `Engine ${pct}%` : 'Models ready';
+  if (chip) chip.textContent = status.paused ? 'Paused' : warming ? `Engine ${pct}%` : 'Models ready';
   $$('[data-engine-ranked]').forEach((el) => { el.textContent = fmtNumber(status.ranks); });
   $$('[data-engine-coverage]').forEach((el) => { el.textContent = `${pct}%`; });
   $$('[data-engine-rate]').forEach((el) => { el.textContent = `${status.perMinute.toFixed(0)}/min`; });
@@ -283,7 +283,7 @@ function updateScanUI() {
   refreshBriefPanel(status);
   $$('[data-scan-reindexed]').forEach((el) => { el.textContent = fmtNumber(status.driftReindex); });
   const scanState = $('#scan-state');
-  if (scanState) scanState.textContent = status.paused ? 'paused' : status.running ? 'running on this device' : 'idle';
+  if (scanState) scanState.textContent = status.paused ? 'paused' : warming ? 'running on this device' : working ? 'refreshing on this device' : 'up to date';
   const pauseBtn = $('#scan-pause');
   if (pauseBtn) pauseBtn.textContent = status.paused ? 'Resume scan' : 'Pause scan';
 }
@@ -359,7 +359,8 @@ function parseRoute() {
   const parts = hash.split('/').filter(Boolean);
   if (parts[0] === 'stock' && parts[1]) return { name: 'stock', param: decodeURIComponent(parts[1]).toUpperCase() };
   if (parts[0] === 'news' && parts[1]) return { name: 'article', param: decodeURIComponent(parts[1]) };
-  const known = ['markets', 'screener', 'watchlist', 'model', 'settings', 'discover', 'cached', 'news', 'about', 'privacy', 'terms', 'how', 'assistant'];
+  if (parts[0] === 'screener') return { name: 'markets', param: null };
+  const known = ['markets', 'watchlist', 'model', 'settings', 'discover', 'cached', 'news', 'about', 'privacy', 'terms', 'how', 'assistant'];
   if (known.includes(parts[0])) return { name: parts[0], param: null };
   return { name: 'markets', param: null };
 }
@@ -393,7 +394,6 @@ function setActiveNav() {
 function viewFor(name) {
   return {
     markets: viewMarkets,
-    screener: viewScreener,
     watchlist: viewWatchlist,
     stock: viewStock,
     settings: viewSettings,
@@ -423,6 +423,7 @@ function softRender() {
 
 function render() {
   destroyCharts();
+  state.spy = {};
   state.route = parseRoute();
   if (state.route.name !== 'settings' && state.cacheTimer) {
     clearInterval(state.cacheTimer);
@@ -437,7 +438,22 @@ function render() {
   updateScanUI();
 }
 
-window.addEventListener('hashchange', render);
+/* Leaving a page fades it out first, then the next page rises in. */
+let leaveTimer = 0;
+window.addEventListener('hashchange', () => {
+  const view = $('#main .view');
+  clearTimeout(leaveTimer);
+  if (!view || !state.index || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    render();
+    return;
+  }
+  view.classList.add('is-leaving');
+  leaveTimer = setTimeout(render, 150);
+});
+
+document.addEventListener('click', (e) => {
+  if (e.target.closest('[data-open-search]')) openSearch();
+});
 
 /* Keep the chat viewport sized to the screen as the browser chrome moves. */
 let chatResizeFrame = 0;
@@ -517,9 +533,95 @@ function bindStars() {
   });
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Section menu: a sticky horizontal jump bar shared by long pages     */
+/* ------------------------------------------------------------------ */
+
+function sectionNavHtml(view, items) {
+  const active = state.spy[view] || items[0][0];
+  return `<nav class="sect-nav" data-spy-nav="${view}" aria-label="Jump to section">
+    <div class="sect-nav-in">${items.map(([id, label]) => `<button class="sect-link" type="button" data-jump="${id}" aria-current="${id === active ? 'true' : 'false'}">${esc(label)}</button>`).join('')}</div>
+  </nav>`;
+}
+
+function sectionHtml(id, { eyebrow = '', title, meta = '', actions = '' }, body) {
+  return `<section class="sect" id="sect-${id}" data-sect="${id}" aria-labelledby="sect-${id}-title">
+    <div class="section-head">
+      <div>
+        ${eyebrow ? `<p class="eyebrow">${esc(eyebrow)}</p>` : ''}
+        <h2 id="sect-${id}-title">${esc(title)}</h2>
+        ${meta ? `<p class="section-meta">${esc(meta)}</p>` : ''}
+      </div>
+      ${actions}
+    </div>
+    ${body}
+  </section>`;
+}
+
+let spyCleanup = null;
+function mountSectionNav(view) {
+  if (spyCleanup) { spyCleanup(); spyCleanup = null; }
+  const nav = document.querySelector(`[data-spy-nav="${view}"]`);
+  if (!nav) return;
+  const setActive = (id) => {
+    state.spy[view] = id;
+    nav.querySelectorAll('[data-jump]').forEach((btn) => {
+      const on = btn.dataset.jump === id;
+      btn.setAttribute('aria-current', on ? 'true' : 'false');
+      if (on) {
+        const box = nav.querySelector('.sect-nav-in');
+        const target = btn.offsetLeft - (box.clientWidth - btn.offsetWidth) / 2;
+        if (box.scrollWidth > box.clientWidth) box.scrollTo({ left: target, behavior: 'smooth' });
+      }
+    });
+  };
+  let lock = 0;
+  let settle = 0;
+  nav.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-jump]');
+    if (!btn) return;
+    const el = document.getElementById(`sect-${btn.dataset.jump}`);
+    if (!el) return;
+    lock = Date.now() + 700;
+    setActive(btn.dataset.jump);
+    clearTimeout(settle);
+    settle = setTimeout(() => { lock = 0; onScroll(); }, 900);
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  let frame = 0;
+  const onScroll = () => {
+    if (frame || Date.now() < lock) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      const sects = [...document.querySelectorAll('[data-sect]')];
+      if (!sects.length) return;
+      let current = sects[0].dataset.sect;
+      for (const el of sects) {
+        if (el.getBoundingClientRect().top <= Math.max(200, window.innerHeight * 0.3)) current = el.dataset.sect;
+      }
+      if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 40) {
+        current = sects[sects.length - 1].dataset.sect;
+      }
+      if (current !== state.spy[view]) setActive(current);
+    });
+  };
+  window.addEventListener('scroll', onScroll, { passive: true });
+  spyCleanup = () => { window.removeEventListener('scroll', onScroll); cancelAnimationFrame(frame); clearTimeout(settle); };
+  onScroll();
+}
+
 /* ------------------------------------------------------------------ */
 /* Views — Markets                                                    */
 /* ------------------------------------------------------------------ */
+
+const MARKET_SECTIONS = [
+  ['brief', 'Daily brief'],
+  ['news', 'News'],
+  ['market', 'Today’s market'],
+  ['picks', 'Recommendations'],
+  ['movers', 'Movers'],
+];
 
 function viewMarkets() {
   const d = state.index;
@@ -556,8 +658,13 @@ function viewMarkets() {
       </div>
     </div>
 
-    ${briefingPanelHtml()}
+    ${sectionNavHtml('markets', MARKET_SECTIONS)}
 
+    ${sectionHtml('brief', { eyebrow: 'Assistant', title: 'Daily brief', meta: 'What matters in the market, written fresh from the latest snapshot.' }, briefingPanelHtml())}
+
+    ${newsSectionHtml(5)}
+
+    ${sectionHtml('market', { eyebrow: 'Live snapshot', title: 'Today’s market', meta: `Indices, the S&P 500 trend, breadth and sector performance for the ${session.label.toLowerCase()} session.` }, `
     <div class="index-strip stagger card-grid">
       ${d.indices.map((i) => `
         <article class="index-card">
@@ -570,12 +677,10 @@ function viewMarkets() {
         </article>`).join('')}
     </div>
 
-    ${newsSectionHtml(5)}
-
-    <div class="layout-split" style="margin-bottom:var(--space-5)">
+    <div class="layout-split">
       <section class="panel" aria-labelledby="pulse-title">
         <div class="panel-head">
-          <h2 id="pulse-title">Market pulse · SPY</h2>
+          <h3 id="pulse-title">Market pulse · SPY</h3>
           <div class="segmented" role="group" aria-label="Chart range">
             ${['1M', '3M', '6M', '1Y'].map((r) => `<button data-market-range="${r}" aria-pressed="${state.range === r}">${r}</button>`).join('')}
           </div>
@@ -591,7 +696,7 @@ function viewMarkets() {
       <div class="stack">
         <section class="panel" aria-labelledby="breadth-title">
           <div class="panel-head">
-            <h2 id="breadth-title">Market breadth</h2>
+            <h3 id="breadth-title">Market breadth</h3>
             <span class="panel-meta">${breadth.universe || 0} equities</span>
           </div>
           <div class="panel-body breadth-body">
@@ -612,8 +717,7 @@ function viewMarkets() {
 
         <section class="panel" aria-labelledby="sector-title">
           <div class="panel-head">
-            <h2 id="sector-title">Sector session</h2>
-            <a class="panel-head-link" href="#/screener">Screener →</a>
+            <h3 id="sector-title">Sector session</h3>
           </div>
           <div class="panel-body" style="padding-block:var(--space-2)">
             ${(d.sectors || []).map((s) => {
@@ -628,39 +732,38 @@ function viewMarkets() {
           </div>
         </section>
       </div>
-    </div>
+    </div>`)}
 
-    <div class="layout-split-even" style="margin-bottom:var(--space-5)">
-      <section class="panel" aria-labelledby="picks-title">
-        <div class="panel-head">
-          <h2 id="picks-title">Live recommendations</h2>
-          <span class="panel-meta" data-rank-meta>ranked on predicted return</span>
-        </div>
-        <div id="ml-picks">${topPicksHtml()}</div>
-        <div class="engine-foot">
-          <span><b data-engine-ranked>0</b> ranked</span>
-          <span><b data-engine-coverage>0%</b> scanned</span>
-          <span><b data-engine-rate>0/min</b> forecasts</span>
-          <span><b data-engine-queue>0</b> queued</span>
-        </div>
-      </section>
-
-      <div class="stack">
-        <section class="panel" aria-labelledby="gain-title">
-          <div class="panel-head">
-            <h2 id="gain-title"><span class="up">▲</span> Session leaders</h2>
-            <a class="panel-head-link" href="#/screener">All →</a>
-          </div>
-          <div class="mover-list">${gainers.map(moverRow).join('')}</div>
-        </section>
-        <section class="panel" aria-labelledby="lose-title">
-          <div class="panel-head">
-            <h2 id="lose-title"><span class="down">▼</span> Session laggards</h2>
-          </div>
-          <div class="mover-list">${losers.map(moverRow).join('')}</div>
-        </section>
+    ${sectionHtml('picks', { eyebrow: 'Model output', title: 'Recommendations', meta: 'Ranked on predicted 21-day return as the on-device engine finishes forecasts.' }, `
+    <section class="panel" aria-labelledby="picks-title">
+      <div class="panel-head">
+        <h3 id="picks-title">Live recommendations</h3>
+        <span class="panel-meta" data-rank-meta>ranked on predicted return</span>
       </div>
-    </div>
+      <div id="ml-picks">${topPicksHtml()}</div>
+      <div class="engine-foot">
+        <span><b data-engine-ranked>0</b> ranked</span>
+        <span><b data-engine-coverage>0%</b> scanned</span>
+        <span><b data-engine-rate>0/min</b> forecasts</span>
+        <span><b data-engine-queue>0</b> queued</span>
+      </div>
+    </section>`)}
+
+    ${sectionHtml('movers', { eyebrow: 'Session', title: 'Movers', meta: 'The biggest gains and falls across the universe today.' }, `
+    <div class="layout-split-even">
+      <section class="panel" aria-labelledby="gain-title">
+        <div class="panel-head">
+          <h3 id="gain-title"><span class="up">▲</span> Session leaders</h3>
+        </div>
+        <div class="mover-list">${gainers.map(moverRow).join('')}</div>
+      </section>
+      <section class="panel" aria-labelledby="lose-title">
+        <div class="panel-head">
+          <h3 id="lose-title"><span class="down">▼</span> Session laggards</h3>
+        </div>
+        <div class="mover-list">${losers.map(moverRow).join('')}</div>
+      </section>
+    </div>`)}
 
     <div class="disclaimer">
       Finanx is a research and visualisation tool. Scores and forecasts are statistical estimates derived from price history and company data, not investment advice. Markets involve risk; past behaviour does not guarantee future results.
@@ -723,150 +826,6 @@ function topPicksHtml() {
 
 function refreshMarketLists() {
   patch($('#ml-picks'), topPicksHtml(), { reorder: allowReorder('picks', 15000) });
-}
-
-/* ------------------------------------------------------------------ */
-/* Views — Screener                                                   */
-/* ------------------------------------------------------------------ */
-
-function viewScreener() {
-  if (!state.index) return '';
-  const sectors = [...new Set(state.index.stocks.map((s) => s.sector).filter(Boolean))].sort();
-  return `
-  <div class="view">
-    <div class="view-head">
-      <div>
-        <p class="eyebrow">Universe · ${state.index.stocks.length} equities</p>
-        <h1>ML screener</h1>
-        <p class="view-sub">Every ticker is scored by the hybrid ensemble. Sort by conviction, expected return or risk-adjusted signal strength.</p>
-      </div>
-      <div class="view-actions">
-        <span class="chip" data-tone="amber" id="scan-chip">${engine.status().running ? 'Engine live' : 'Models ready'}</span>
-      </div>
-    </div>
-
-    <div class="filter-bar">
-      <label class="search-input-wrap">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/></svg>
-        <input class="input" id="screen-q" type="search" placeholder="Filter by ticker or name" value="${esc(state.screener.q)}" data-testid="input-screen-search" />
-      </label>
-      <label class="sr-only" for="screen-sector">Sector</label>
-      <select class="select" id="screen-sector">
-        <option value="all">All sectors</option>
-        ${sectors.map((s) => `<option value="${esc(s)}" ${state.screener.sector === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
-      </select>
-      <label class="sr-only" for="screen-signal">Signal</label>
-      <select class="select" id="screen-signal">
-        ${[['all', 'All signals'], ['buy', 'Buy +'], ['strong-buy', 'Strong buy'], ['hold', 'Hold'], ['sell', 'Sell']]
-          .map(([v, l]) => `<option value="${v}" ${state.screener.signal === v ? 'selected' : ''}>${l}</option>`).join('')}
-      </select>
-      <span class="spacer"></span>
-      <span class="scan-status"><span class="scan-track"><i data-scan-bar></i></span><span data-scan-text>Scoring…</span></span>
-      <span class="result-count" id="screen-count"></span>
-    </div>
-
-    <section class="panel">
-      <div class="table-wrap">
-        <table class="data-table" aria-label="Stock screener results">
-          <thead>
-            <tr>
-              <th scope="col">Company</th>
-              ${[
-                ['price', 'Price'], ['changePct', 'Chg'], ['ret1m', '1M'], ['score', 'Score'],
-                ['signal', 'Signal'], ['exp21', '30d fc'], ['confidence', 'Conf'], ['ret1y', '1Y'],
-              ].map(([key, label]) => `<th scope="col" data-sort="${key}" tabindex="0" role="button">${label}<span class="sort-caret">↕</span></th>`).join('')}
-              <th scope="col">90d</th>
-            </tr>
-          </thead>
-          <tbody id="screen-body"></tbody>
-        </table>
-      </div>
-    </section>
-
-    <div class="screen-more" id="screen-more-wrap" hidden>
-      <button class="btn btn-sm" id="screen-more">Show every result</button>
-    </div>
-
-    <div class="disclaimer">Signals combine price-derived features with valuation and quality inputs. Confidence reflects out-of-sample consistency of the ensemble, not a guarantee. Do your own research.</div>
-  </div>`;
-}
-
-function screenerRows() {
-  if (!state.index) return { rows: [], filtered: [] };
-  const { q, sector, signal, sort, dir } = state.screener;
-  let rows = state.index.stocks.map((s) => ({ s, a: analysis(s.symbol) }));
-
-  const query = q.trim().toLowerCase();
-  if (query) {
-    rows = rows.filter(({ s }) => s.symbol.toLowerCase().includes(query) || (s.name || '').toLowerCase().includes(query));
-  }
-  if (sector !== 'all') rows = rows.filter(({ s }) => s.sector === sector);
-  if (signal !== 'all') {
-    rows = rows.filter(({ a }) => {
-      if (!a) return false;
-      if (signal === 'buy') return a.signal === 'buy' || a.signal === 'strong-buy';
-      if (signal === 'sell') return a.signal === 'sell' || a.signal === 'strong-sell';
-      return a.signal === signal;
-    });
-  }
-
-  const val = ({ s, a }, key) => {
-    switch (key) {
-      case 'price': return s.price;
-      case 'changePct': return s.changePct;
-      case 'ret1m': return s.ret1m;
-      case 'ret1y': return s.ret1y;
-      case 'score': return a ? a.score : -1;
-      case 'signal': return a ? a.score : -1;
-      case 'exp21': return a ? a.exp21 : -Infinity;
-      case 'confidence': return a ? a.confidence : -1;
-      default: return 0;
-    }
-  };
-  rows.sort((x, y) => {
-    const vx = val(x, sort), vy = val(y, sort);
-    return dir === 'desc' ? vy - vx : vx - vy;
-  });
-  return { rows, filtered: rows };
-}
-
-function refreshScreenerRows() {
-  const body = $('#screen-body');
-  if (!body) return;
-  const { rows } = screenerRows();
-  const count = $('#screen-count');
-  if (count) count.textContent = `${fmtNumber(rows.length)} match${rows.length === 1 ? '' : 'es'}`;
-  const limit = Number.isFinite(state.screener.limit) ? state.screener.limit : rows.length;
-  const visible = rows.slice(0, limit);
-  const moreWrap = $('#screen-more-wrap');
-  const moreBtn = $('#screen-more');
-  if (moreWrap && moreBtn) {
-    moreWrap.hidden = rows.length <= limit;
-    moreBtn.textContent = `Show all ${fmtNumber(rows.length)} results`;
-  }
-  patch(body, visible.map(({ s, a }) => `
-    <tr data-row="${esc(s.symbol)}">
-      <td>
-        <a class="row-link" href="#/stock/${esc(s.symbol)}">
-          <span class="cell-sym">
-            <span class="logo">${esc(initials(s.name, s.symbol))}</span>
-            <span style="min-width:0">
-              <span class="t" style="display:block">${esc(s.symbol)}</span>
-              <span class="n" style="display:block">${esc(s.name)}</span>
-            </span>
-          </span>
-        </a>
-      </td>
-      <td>$${fmtPrice(s.price)}</td>
-      <td class="${pctClass(s.changePct)}">${fmtPct(s.changePct)}</td>
-      <td class="${pctClass(s.ret1m)}">${fmtPct(s.ret1m, 1)}</td>
-      <td>${scoreCell(a ? a.score : null)}</td>
-      <td>${signalBadge(a ? a.signal : 'scan')}</td>
-      <td>${a ? forecastCell(a.exp21) : '<span class="flat">—</span>'}</td>
-      <td>${a ? `${Math.round(a.confidence)}%` : '<span class="flat">—</span>'}</td>
-      <td class="${pctClass(s.ret1y)}">${fmtPct(s.ret1y, 1)}</td>
-      <td class="spark-cell">${sparkline(s.spark, { width: 88, height: 26 })}</td>
-    </tr>`).join('') || `<tr><td colspan="10"><div class="table-empty">No tickers match those filters.</div></td></tr>`, { reorder: allowReorder('screener', 20000) });
 }
 
 /* ------------------------------------------------------------------ */
@@ -951,8 +910,8 @@ function viewStock() {
     return `<div class="empty">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/></svg>
       <h3>${esc(symbol)} is not in the scored universe</h3>
-      <p>Finanx covers ${state.index?.stocks.length || 0} US equities and keeps widening coverage. Try the screener to browse the full list.</p>
-      <a class="btn btn-primary" href="#/screener">Open screener</a>
+      <p>Finanx covers ${state.index?.stocks.length || 0} US equities and keeps widening coverage. Search for a ticker or company to find it.</p>
+      <button class="btn btn-primary" type="button" data-open-search>Search stocks</button>
     </div>`;
   }
   const f = state.fundamentals[symbol] || {};
@@ -962,7 +921,6 @@ function viewStock() {
   <div class="view">
     <div class="stock-head">
       <div class="stock-id">
-        <span class="stock-logo">${esc(initials(s.name, symbol))}</span>
         <div style="min-width:0">
           <h1>${esc(s.name)}</h1>
           <div class="meta">
@@ -1188,7 +1146,7 @@ function viewWatchlist() {
         <p class="view-sub">Your saved tickers with live model signals. Stored on this device.</p>
       </div>
       <div class="view-actions">
-        <a class="btn btn-sm" href="#/screener">Add tickers</a>
+        <button class="btn btn-sm" type="button" data-open-search>Add tickers</button>
       </div>
     </div>
     <div id="watch-content">${watchContent(symbols)}</div>
@@ -1200,8 +1158,8 @@ function watchContent(symbols) {
     return `<div class="empty">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l2.5 5.3 5.5.7-4 4 1 5.5-5-2.8-5 2.8 1-5.5-4-4 5.5-.7z"/></svg>
       <h3>Your watchlist is empty</h3>
-      <p>Star a ticker from the screener or any stock page to track its signal here.</p>
-      <a class="btn btn-primary" href="#/screener">Browse the screener</a>
+      <p>Star a ticker from any stock page to track its signal here.</p>
+      <button class="btn btn-primary" type="button" data-open-search>Search stocks</button>
     </div>`;
   }
   const rows = symbols.map((sym) => ({ sym, s: stock(sym), a: analysis(sym) }));
@@ -1284,6 +1242,14 @@ function clockOf(ms) {
   }
 }
 
+const SETTINGS_SECTIONS = [
+  ['appearance', 'Appearance'],
+  ['assistant', 'Assistant'],
+  ['cache', 'Cached forecasts'],
+  ['offline', 'Offline'],
+  ['about', 'About'],
+];
+
 function viewSettings() {
   const theme = currentTheme();
   const keySet = hasAssistant();
@@ -1297,18 +1263,22 @@ function viewSettings() {
       </div>
     </div>
 
-    <section class="panel" style="margin-bottom:var(--space-5)">
-      <div class="panel-head"><h2>Appearance</h2><span class="panel-meta">follows your system until you choose</span></div>
+    ${sectionNavHtml('settings', SETTINGS_SECTIONS)}
+
+    ${sectionHtml('appearance', { eyebrow: 'Display', title: 'Appearance' }, `
+    <section class="panel">
+      <div class="panel-head"><h3>Colour theme</h3><span class="panel-meta">follows your system until you choose</span></div>
       <div class="panel-body">
         <div class="segmented" role="group" aria-label="Colour theme">
           <button type="button" data-theme-set="dark" aria-pressed="${theme === 'dark'}">Dark</button>
           <button type="button" data-theme-set="light" aria-pressed="${theme === 'light'}">Light</button>
         </div>
       </div>
-    </section>
+    </section>`)}
 
-    <section class="panel" style="margin-bottom:var(--space-5)">
-      <div class="panel-head"><h2>Finanx Assistant</h2><span class="panel-meta">${keySet ? 'included' : 'cached data only'}</span></div>
+    ${sectionHtml('assistant', { eyebrow: 'Chat and briefings', title: 'Assistant' }, `
+    <section class="panel">
+      <div class="panel-head"><h3>Finanx Assistant</h3><span class="panel-meta">${keySet ? 'included' : 'cached data only'}</span></div>
       <div class="panel-body">
         <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-2)">${keySet ? `Briefings and chat are included: answers come from Z.AI's free <b>${esc(state.assistant.model)}</b> model, with nothing to set up and nothing billed to you.` : 'Model answers are off in this build, so the assistant reads the market and replies from cached data. Nothing to set up either way.'}</p>
         <p class="scan-status" data-note style="margin-bottom:var(--space-4)">Every answer is built from the market snapshot and your cached forecasts on this device. Without a connection the assistant keeps replying from that same data.</p>
@@ -1316,11 +1286,12 @@ function viewSettings() {
           <a class="btn btn-sm btn-primary" href="#/assistant">Open assistant</a>
         </div>
       </div>
-    </section>
+    </section>`)}
 
-    <section class="panel" style="margin-bottom:var(--space-5)">
+    ${sectionHtml('cache', { eyebrow: 'Storage', title: 'Cached forecasts' }, `
+    <section class="panel">
       <div class="panel-head">
-        <h2>Cached forecasts</h2>
+        <h3>On this device</h3>
         <span class="panel-meta" id="cs-stamp">Reading device storage…</span>
       </div>
       <div class="panel-body">
@@ -1344,17 +1315,19 @@ function viewSettings() {
           <button class="btn btn-sm" id="cs-clear" type="button">Clear cached forecasts</button>
         </div>
       </div>
-    </section>
+    </section>`)}
 
-    <section class="panel" style="margin-bottom:var(--space-5)">
-      <div class="panel-head"><h2>Offline and install</h2><span class="panel-meta">progressive web app</span></div>
+    ${sectionHtml('offline', { eyebrow: 'App', title: 'Offline and install' }, `
+    <section class="panel">
+      <div class="panel-head"><h3>Progressive web app</h3><span class="panel-meta">progressive web app</span></div>
       <div class="panel-body">
         <p class="prose" style="font-size:var(--text-sm)">Installing Finanx keeps the app shell, the latest market snapshot and your cached forecasts available without a connection. Use your browser's install control, or the install button in the header when it appears.</p>
       </div>
-    </section>
+    </section>`)}
 
+    ${sectionHtml('about', { eyebrow: 'Finanx', title: 'About' }, `
     <section class="panel">
-      <div class="panel-head"><h2>About</h2><span class="panel-meta">last updated ${esc(UPDATED)}</span></div>
+      <div class="panel-head"><h3>Legal and background</h3><span class="panel-meta">last updated ${esc(UPDATED)}</span></div>
       <div class="panel-body">
         <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-4)">Finanx is an educational market research tool. It scores US equities with a machine-learning ensemble that runs entirely in your browser, over price history published from yfinance. It is not a broker, it does not hold money, and it cannot place orders.</p>
         <div class="legal-actions">
@@ -1363,7 +1336,7 @@ function viewSettings() {
           <a class="btn btn-sm" href="#/privacy">Privacy policy</a>
         </div>
       </div>
-    </section>
+    </section>`)}
   </div>`;
 }
 
@@ -1414,7 +1387,6 @@ function renderCacheTable(opts = {}) {
       <td>
         <a class="row-link" href="#/stock/${esc(r.symbol)}">
           <span class="cell-sym">
-            <span class="logo">${esc(initials(stock(r.symbol)?.name, r.symbol))}</span>
             <span class="t">${esc(r.symbol)}</span>
           </span>
         </a>
@@ -1738,6 +1710,7 @@ async function mountBacktestChart(containerId, symbol) {
 
 function mountView() {
   state.loadToken++;
+  if (spyCleanup) { spyCleanup(); spyCleanup = null; }
   clearInterval(state.cacheTimer);
   clearInterval(state.discoverTimer);
   hideTooltip();
@@ -1758,32 +1731,6 @@ function mountView() {
     requestAnimationFrame(() => {
       $$('.bar-fill[data-w]').forEach((el) => { el.style.width = `${el.dataset.w}%`; });
     });
-  }
-
-  if (route.name === 'screener') {
-    refreshScreenerRows();
-    $$('.data-table thead th[data-sort]').forEach((th) => {
-      const activate = () => {
-        const key = th.dataset.sort;
-        if (state.screener.sort === key) state.screener.dir = state.screener.dir === 'desc' ? 'asc' : 'desc';
-        else { state.screener.sort = key; state.screener.dir = 'desc'; }
-        $$('.data-table thead th').forEach((h) => h.removeAttribute('aria-sort'));
-        th.setAttribute('aria-sort', state.screener.dir === 'desc' ? 'descending' : 'ascending');
-        refreshScreenerRows();
-      };
-      th.addEventListener('click', activate);
-      th.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); } });
-    });
-    $('#screen-more')?.addEventListener('click', () => {
-      state.screener.limit = Infinity;
-      refreshScreenerRows();
-    });
-    $('#screen-q')?.addEventListener('input', debounce((e) => {
-      state.screener.q = e.target.value;
-      refreshScreenerRows();
-    }, 140));
-    $('#screen-sector')?.addEventListener('change', (e) => { state.screener.sector = e.target.value; refreshScreenerRows(); });
-    $('#screen-signal')?.addEventListener('change', (e) => { state.screener.signal = e.target.value; refreshScreenerRows(); });
   }
 
   if (route.name === 'markets') {
@@ -1825,6 +1772,8 @@ function mountView() {
   if (route.name === 'settings') {
     mountSettings();
   }
+
+  if (['markets', 'discover', 'settings'].includes(route.name)) mountSectionNav(route.name);
 }
 
 function mountStockView(symbol) {
@@ -1913,18 +1862,13 @@ function newsCardHtml(item, opts = {}) {
 
 function newsSectionHtml(limit = 5) {
   const items = newsItems().slice(0, limit);
-  return `<section class="news-section" aria-labelledby="news-head">
-    <div class="section-head">
-      <div>
-        <p class="eyebrow">From the wires</p>
-        <h2 id="news-head">Market news</h2>
-      </div>
-      <a class="btn btn-sm" href="#/news">Open news</a>
-    </div>
-    ${items.length
-      ? `<div class="news-grid">${items.map((i) => newsCardHtml(i)).join('')}</div>`
-      : `<div class="panel"><div class="panel-body"><div class="skel skel-line" style="width:70%"></div><div class="skel skel-line" style="width:45%"></div><div class="skel skel-line" style="width:55%"></div></div></div>`}
-  </section>`;
+  return sectionHtml('news', {
+    eyebrow: 'From the wires',
+    title: 'Market news',
+    actions: '<a class="btn btn-sm" href="#/news">Open news</a>',
+  }, items.length
+    ? `<div class="news-grid">${items.map((i) => newsCardHtml(i)).join('')}</div>`
+    : `<div class="panel"><div class="panel-body"><div class="skel skel-line" style="width:70%"></div><div class="skel skel-line" style="width:45%"></div><div class="skel skel-line" style="width:55%"></div></div></div>`);
 }
 
 function viewNews() {
@@ -2203,7 +2147,7 @@ async function ensureAiBriefing(force = false) {
 function briefingPanelHtml() {
   return `<section class="panel assistant-panel brief-panel" aria-labelledby="brief-title">
     <div class="panel-head">
-      <h2 id="brief-title">Finanx Assistant</h2>
+      <h3 id="brief-title">Finanx Assistant</h3>
       <span class="panel-meta" id="brief-stamp">${hasAssistant() ? 'market briefing' : 'on-device summary'}</span>
     </div>
     <div class="panel-body brief-body" id="brief-body">
@@ -2258,7 +2202,7 @@ function discGridHtml(rows, empty, reasonOf = null) {
 
 function scanPanelHtml() {
   return `<section class="panel" aria-labelledby="scan-title">
-    <div class="panel-head"><h2 id="scan-title">Scan from screen</h2><span class="panel-meta" id="scan-state">running on this device</span></div>
+    <div class="panel-head"><h3 id="scan-title">Scan engine</h3><span class="panel-meta" id="scan-state">running on this device</span></div>
     <div class="panel-body">
       <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-4)">The engine batches through the universe two tickers at a time, refills its queue as forecasts expire and asks for newly discovered names every couple of minutes. Every forecast carries a seven-second ceiling and every data read twelve, so nothing can hang.</p>
       <dl class="stat-grid" style="border:1px solid var(--divider);border-radius:var(--radius-md);overflow:hidden;margin-bottom:var(--space-4)">
@@ -2294,19 +2238,13 @@ function discoverCacheHtml() {
   }).join('')}</div>`;
 }
 
-const DISCOVER_TABS = [
+const DISCOVER_SECTIONS = [
   ['foryou', 'For you'],
   ['today', 'Today'],
   ['ideas', 'Ideas'],
   ['news', 'News'],
   ['scanner', 'Scanner'],
 ];
-
-function discoverTabsHtml(active) {
-  return `<div class="disc-tabs" role="tablist" aria-label="Discover sections">
-    ${DISCOVER_TABS.map(([id, label]) => `<button class="disc-tab" type="button" role="tab" data-discover-tab="${id}" aria-selected="${id === active ? 'true' : 'false'}">${label}</button>`).join('')}
-  </div>`;
-}
 
 function viewDiscover() {
   if (!state.index) return '';
@@ -2325,26 +2263,25 @@ function viewDiscover() {
   const gainers = [...priced].sort((a, b) => b.changePct - a.changePct).slice(0, 4);
   const losers = [...priced].sort((a, b) => a.changePct - b.changePct).slice(0, 4);
   const sectorRows = [...(d.sectors || [])].sort((a, b) => (b.changePct || 0) - (a.changePct || 0));
-  const active = state.discoverTab || 'foryou';
 
   const section = (title, meta, body) => `
-    <section class="disc-section" aria-labelledby="disc-${esc(title.toLowerCase().replace(/\s+/g, '-'))}">
+    <div class="disc-section">
       <div class="disc-head">
-        <h2 id="disc-${esc(title.toLowerCase().replace(/\s+/g, '-'))}">${esc(title)}</h2>
+        <h3>${esc(title)}</h3>
         ${meta ? `<span class="disc-meta">${esc(meta)}</span>` : ''}
       </div>
       ${body}
-    </section>`;
+    </div>`;
 
   const forYouBody = forYou.length
     ? discGridHtml(forYou, '', ({ s }) => `${s.sector ? `${s.sector} · you follow` : 'A fresh idea'}`)
     : `<div class="disc-hero">
         <h3>Make this yours</h3>
         <p>Star a few tickers and Discover fills with ideas from those sectors, screened by the same model that ranks the market.</p>
-        <a class="btn btn-sm" href="#/screener">Browse the screener</a>
+        <button class="btn btn-sm" type="button" data-open-search>Search stocks</button>
       </div>${discGridHtml(recommended.slice(0, 3), 'Rankings appear as the scanner scores names.')}`;
 
-  const todayBody = `
+  const todayBody = `<div class="disc-stack">
     ${section('Leaders', 'biggest gains today', discGridHtml(
       gainers.map((s) => ({ s, a: analysis(s.symbol) })),
       'Price data is still loading.',
@@ -2357,27 +2294,25 @@ function viewDiscover() {
       <div class="sector-line">
         <span class="sector-name">${esc(row.name)}</span>
         <span class="sector-val ${pctClass(row.changePct)}">${fmtPct(row.changePct)}</span>
-      </div>`).join('')}</div>` : '<p class="disc-empty">Sector data is loading.</p>')}`;
+      </div>`).join('')}</div>` : '<p class="disc-empty">Sector data is loading.</p>')}</div>`;
 
-  const ideasBody = `
+  const ideasBody = `<div class="disc-stack">
     ${section('Recommended', 'highest model score', discGridHtml(recommended, 'Rankings appear as the scanner scores names.'))}
-    ${section('Opportunities', 'double-digit off the high', discGridHtml(opportunities, 'No qualifying setups right now. The screen needs a double-digit discount and a positive model view.', (row) => `${row.off.toFixed(0)}% below the 52-week high`))}`;
+    ${section('Opportunities', 'double-digit off the high', discGridHtml(opportunities, 'No qualifying setups right now. The screen needs a double-digit discount and a positive model view.', (row) => `${row.off.toFixed(0)}% below the 52-week high`))}</div>`;
 
   const newsBody = newsItems().length
     ? `<div class="news-grid">${newsItems().slice(0, 6).map((i) => newsCardHtml(i)).join('')}</div>`
     : `<p class="disc-empty">Headlines are loading.</p><div class="skel skel-line" style="width:70%"></div><div class="skel skel-line" style="width:45%"></div>`;
 
-  const scannerBody = `
+  const scannerBody = `<div class="disc-stack">
     ${scanPanelHtml()}
     <section class="panel" aria-labelledby="indexed-title" style="margin-top:var(--space-5)">
       <div class="panel-head">
-        <h2 id="indexed-title">Just indexed</h2>
+        <h3 id="indexed-title">Just indexed</h3>
         <a class="panel-head-link" href="#/cached">All cached stocks →</a>
       </div>
       <div id="disc-cache">${discoverCacheHtml()}</div>
-    </section>`;
-
-  const bodies = { foryou: forYouBody, today: todayBody, ideas: ideasBody, news: newsBody, scanner: scannerBody };
+    </section></div>`;
 
   return `
   <div class="view">
@@ -2393,11 +2328,13 @@ function viewDiscover() {
       </div>
     </div>
 
-    ${discoverTabsHtml(active)}
+    ${sectionNavHtml('discover', DISCOVER_SECTIONS)}
 
-    <div class="disc-body">
-      ${bodies[active] || forYouBody}
-    </div>
+    ${sectionHtml('foryou', { eyebrow: 'Personal', title: 'For you', meta: 'Ideas from the sectors you follow.' }, forYouBody)}
+    ${sectionHtml('today', { eyebrow: 'Session', title: 'Today', meta: 'Leaders, laggards and sector order.' }, todayBody)}
+    ${sectionHtml('ideas', { eyebrow: 'Model output', title: 'Ideas', meta: 'Highest scores and discounted setups.' }, ideasBody)}
+    ${sectionHtml('news', { eyebrow: 'From the wires', title: 'News', actions: '<a class="btn btn-sm" href="#/news">Open news</a>' }, newsBody)}
+    ${sectionHtml('scanner', { eyebrow: 'Engine', title: 'Scanner', meta: 'Live status of the on-device forecasting engine.' }, scannerBody)}
 
     <div class="disclaimer" style="margin-top:var(--space-5)">
       Rankings are model output on end-of-day data, not investment advice. A high score means the ensemble favours the setup, not that the price must rise.
@@ -2632,10 +2569,11 @@ function viewAssistant() {
         <div class="chat-log" id="chat-log" aria-live="polite">${chatLogHtml(session)}</div>
         <form class="chat-form" id="chat-form">
           <label class="sr-only" for="chat-input">Message</label>
-          <textarea class="input chat-input" id="chat-input" rows="2" placeholder="Ask about a stock, the market, or change a setting" ${state.chat.busy ? 'disabled' : ''}></textarea>
-          <button class="btn btn-primary" type="submit" id="chat-send" ${state.chat.busy ? 'disabled' : ''}>Send</button>
+          <textarea class="chat-input" id="chat-input" rows="1" placeholder="Message Assistant…" ${state.chat.busy ? 'disabled' : ''}></textarea>
+          <button class="chat-send" type="submit" id="chat-send" aria-label="Send message" ${state.chat.busy ? 'disabled' : ''}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5.5 11.5L12 5l6.5 6.5"/></svg>
+          </button>
         </form>
-        ${hasAssistant() ? '' : `<p class="chat-hint">Model answers are off in this build, so replies come from cached data and on-device analysis.</p>`}
       </section>
     </div>
   </div>`;
@@ -2645,7 +2583,7 @@ function chatIntroHtml() {
   return `<div class="chat-intro">
     <p class="eyebrow">Finanx Assistant</p>
     <h1>Assistant</h1>
-    <p class="chat-intro-sub">${hasAssistant() ? `Answers come from ${esc(state.assistant.model)}, reading the full market snapshot, model output, cached forecasts and headlines. Tickers it names link to their pages.` : 'Running on cached data and on-device analysis.'}</p>
+    <p class="chat-intro-sub">${hasAssistant() ? `Answers come from ${esc(state.assistant.model)}, reading the full market snapshot, model output, cached forecasts and headlines. Tickers it names link to their pages.` : 'Model answers are off in this build, so replies come from cached data and on-device analysis.'}</p>
   </div>`;
 }
 
@@ -2952,7 +2890,14 @@ function mountAssistant() {
     if (!input) return;
     const value = input.value;
     input.value = '';
+    input.style.height = '';
     sendChat(value);
+  });
+
+  $('#chat-input')?.addEventListener('input', (e) => {
+    const el = e.target;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 150)}px`;
   });
 
   $('#chat-input')?.addEventListener('keydown', (e) => {
@@ -3070,14 +3015,6 @@ function bindScanControls() {
 
 function mountDiscover() {
   bindScanControls();
-  $$('[data-discover-tab]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const next = btn.getAttribute('data-discover-tab');
-      if (!next || next === state.discoverTab) return;
-      state.discoverTab = next;
-      render();
-    });
-  });
   const paint = () => {
     const target = $('#disc-cache');
     if (target) target.innerHTML = discoverCacheHtml();
@@ -3109,8 +3046,15 @@ function openSearch() {
 function closeSearch() {
   const dialog = $('#search-dialog');
   if (!dialog) return;
-  if (typeof dialog.close === 'function') dialog.close();
-  else dialog.removeAttribute('open');
+  if (!dialog.open || dialog.classList.contains('is-closing')) return;
+  const finish = () => {
+    dialog.classList.remove('is-closing');
+    if (typeof dialog.close === 'function') dialog.close();
+    else dialog.removeAttribute('open');
+  };
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) { finish(); return; }
+  dialog.classList.add('is-closing');
+  setTimeout(finish, 160);
 }
 
 function renderSearch(query) {
@@ -3129,7 +3073,6 @@ function renderSearch(query) {
   }
   wrap.innerHTML = results.map((s, i) => `
     <a class="search-item ${i === 0 ? 'is-active' : ''}" href="#/stock/${esc(s.symbol)}" data-search-item>
-      <span class="si-logo">${esc(initials(s.name, s.symbol))}</span>
       <span class="si-main">
         <span class="si-sym" style="display:block">${esc(s.symbol)}</span>
         <span class="si-name" style="display:block">${esc(s.name)}</span>
