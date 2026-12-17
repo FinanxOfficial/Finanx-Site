@@ -1,6 +1,6 @@
 /* Finanx service worker — offline shell, fresh data when online. */
 
-const VERSION = 'finanx-v19';
+const VERSION = 'finanx-v20';
 const SHELL = [
   './',
   './index.html',
@@ -28,7 +28,7 @@ const SHELL = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(VERSION)
-      .then((cache) => cache.addAll(SHELL).catch(() => undefined))
+      .then((cache) => cache.addAll(SHELL.map((url) => new Request(url, { cache: 'reload' }))).catch(() => undefined))
       .then(() => self.skipWaiting())
   );
 });
@@ -89,15 +89,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static assets: cache first, refresh in background.
+  // Static assets: network first so a deploy shows immediately, cache for offline.
   event.respondWith(
-    caches.match(request).then((cached) => {
-      const network = fetch(request).then((res) => {
+    fetch(request, { cache: 'no-cache' })
+      .then((res) => {
         const copy = res.clone();
         caches.open(VERSION).then((c) => c.put(request, copy)).catch(() => {});
         return res;
-      }).catch(() => cached);
-      return cached || network;
-    })
+      })
+      .catch(() => caches.match(request))
   );
 });
