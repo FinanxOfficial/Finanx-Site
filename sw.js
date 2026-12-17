@@ -1,6 +1,6 @@
 /* Finanx service worker — offline shell, fresh data when online. */
 
-const VERSION = 'finanx-v8';
+const VERSION = 'finanx-v9';
 const SHELL = [
   './',
   './index.html',
@@ -55,6 +55,20 @@ self.addEventListener('fetch', (event) => {
           return res;
         })
         .catch(() => caches.match('./index.html').then((r) => r || caches.match('./')))
+    );
+    return;
+  }
+
+  // Site config: network first so a key change applies on the next load.
+  if (url.pathname.endsWith('/assets/js/config.js')) {
+    event.respondWith(
+      fetch(request)
+        .then((res) => {
+          const copy = res.clone();
+          caches.open(VERSION).then((c) => c.put(request, copy)).catch(() => {});
+          return res;
+        })
+        .catch(() => caches.match(request))
     );
     return;
   }

@@ -32,7 +32,7 @@ const state = {
   cacheRows: null,
   news: null,
   discoveredMax: 0,
-  chat: { sessions: [], activeId: null, busy: false, editing: null },
+  chat: { sessions: [], activeId: null, busy: false, editing: null, sidebar: null },
   assistant: { key: ZAI_KEY, model: ZAI_MODEL || DEFAULT_MODEL },
   charts: [],
   loadToken: 0,
@@ -349,7 +349,7 @@ function viewFor(name) {
 function softRender() {
   if (!state.index) return;
   const main = $('#main');
-  if (!main || state.route.name === 'settings') return;
+  if (!main || state.route.name === 'settings' || state.route.name === 'assistant') return;
   patch(main, viewFor(state.route.name)());
   bindStars();
   updateScanUI();
@@ -372,6 +372,13 @@ function render() {
 }
 
 window.addEventListener('hashchange', render);
+
+/* Keep the chat viewport sized to the screen as the browser chrome moves. */
+let chatResizeFrame = 0;
+window.addEventListener('resize', () => {
+  cancelAnimationFrame(chatResizeFrame);
+  chatResizeFrame = requestAnimationFrame(() => sizeChat());
+});
 
 /* ------------------------------------------------------------------ */
 /* Shared building blocks                                             */
@@ -2045,7 +2052,7 @@ function briefingPanelHtml() {
     <div class="panel-body brief-body" id="brief-body">${renderMarkdown(briefingText())}</div>
     <div class="panel-foot">
       <a class="btn btn-sm btn-primary" href="#/assistant">Open assistant</a>
-      ${state.assistant.key ? `<button class="btn btn-sm" id="brief-refresh" type="button">Rewrite with AI</button>` : `<a class="btn btn-sm" href="#/assistant">Open assistant</a>`}
+      ${state.assistant.key ? `<button class="btn btn-sm" id="brief-refresh" type="button">Rewrite with AI</button>` : ''}
     </div>
   </section>`;
 }
@@ -2367,13 +2374,21 @@ function viewAssistant() {
       </div>
     </div>
 
-    <div class="chat-layout">
-      <aside class="chat-list" aria-label="Conversations">
-        <div class="chat-list-head"><span>Conversations</span><span class="panel-meta">${sessions.length}</span></div>
+    <div class="chat-layout${state.chat.sidebar === false ? ' is-collapsed' : ''}" id="chat-layout">
+      <aside class="chat-list" id="chat-list" aria-label="Conversations">
+        <div class="chat-list-head">
+          <span>Conversations</span>
+          <button class="chat-close" id="chat-side-close" type="button" aria-label="Hide conversations" title="Hide conversations">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+          </button>
+        </div>
         <div class="chat-sessions" id="chat-sessions">${sessionListHtml(sessions)}</div>
       </aside>
       <section class="chat-main">
         <div class="chat-head">
+          <button class="chat-toggle" id="chat-side-toggle" type="button" aria-label="Show conversations" aria-expanded="false" title="Conversations">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
+          </button>
           <h2 id="chat-title">${esc(session?.title || 'New chat')}</h2>
           <button class="btn btn-sm" id="chat-rename" type="button">Rename</button>
         </div>
@@ -2519,9 +2534,12 @@ async function requestReply(session) {
       session.messages.push({ role: 'assistant', content: reply });
     }
   } catch (error) {
+    const reason = /fetch|network|cors/i.test(error.message || '')
+      ? 'the connection to Z.AI was blocked or dropped'
+      : error.message;
     session.messages.push({
       role: 'assistant',
-      content: `I could not reach Z.AI (${error.message}). Your conversation is saved, so you can try again with Regenerate. If the key was rejected, check it in settings.`,
+      content: `I could not reach Z.AI (${reason}). Your conversation is saved, so you can try again with Regenerate.`,
     });
   } finally {
     state.chat.busy = false;
@@ -2570,9 +2588,46 @@ function beginRename(id) {
   });
 }
 
+function setChatSidebar(open) {
+  state.chat.sidebar = Boolean(open);
+  try { localStorage.setItem('finanx.chat.sidebar', open ? '1' : '0'); } catch { /* storage blocked */ }
+  syncChatSidebar();
+}
+
+function syncChatSidebar() {
+  const layout = $('#chat-layout');
+  const toggle = $('#chat-side-toggle');
+  if (!layout) return;
+  const open = state.chat.sidebar !== false;
+  layout.classList.toggle('is-collapsed', !open);
+  if (toggle) toggle.setAttribute('aria-expanded', String(open));
+}
+
+function sizeChat() {
+  const layout = $('#chat-layout');
+  if (!layout) return;
+  const nav = $('.tabbar');
+  const navH = nav && getComputedStyle(nav).display !== 'none' ? nav.offsetHeight : 0;
+  const top = layout.getBoundingClientRect().top;
+  const avail = window.innerHeight - top - navH - 16;
+  const height = Math.max(340, Math.round(avail));
+  document.documentElement.style.setProperty('--chat-h', `${height}px`);
+  if (layout.getBoundingClientRect().height !== height) layout.style.height = `${height}px`;
+}
+
 function mountAssistant() {
   if (!state.chat.activeId) activeSession();
+  if (state.chat.sidebar === null) {
+    let saved = null;
+    try { saved = localStorage.getItem('finanx.chat.sidebar'); } catch { /* storage blocked */ }
+    state.chat.sidebar = saved === null ? window.innerWidth > 920 : saved === '1';
+  }
+  syncChatSidebar();
+  sizeChat();
   renderChatPanels();
+
+  $('#chat-side-toggle')?.addEventListener('click', () => setChatSidebar(true));
+  $('#chat-side-close')?.addEventListener('click', () => setChatSidebar(false));
 
   $('#chat-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -2607,6 +2662,7 @@ function mountAssistant() {
     const open = e.target.closest('[data-chat-open]');
     if (open) {
       state.chat.activeId = open.dataset.chatOpen;
+      if (window.innerWidth <= 920) state.chat.sidebar = false;
       render();
       return;
     }
@@ -2828,6 +2884,10 @@ function bindInstall() {
 
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator)) return;
+  const controlled = Boolean(navigator.serviceWorker.controller);
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (controlled) window.location.reload();
+  });
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   });
