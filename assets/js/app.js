@@ -2613,6 +2613,7 @@ async function requestReply(session) {
       const history = session.messages.slice(-14).map((m) => ({ role: m.role, content: m.content }));
       const reply = await timed(`Asked Z.AI ${state.assistant.model}`, `${history.length} messages, ${ASSISTANT_KEYS.length} key${ASSISTANT_KEYS.length === 1 ? '' : 's'} available`, () => askZai({
         messages: [{ role: 'system', content: context }, ...history],
+        thinking: 'off',
       }));
       session.messages.push({ role: 'assistant', content: reply, trace });
     }
