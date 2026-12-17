@@ -12,6 +12,58 @@ const MAX_MESSAGES = 60;
 export const DEFAULT_MODEL = 'glm-4.7-flash';
 export const ZAI_ENDPOINT = 'https://api.z.ai/api/paas/v4/chat/completions';
 
+/* Model providers. Everything except Anthropic speaks the OpenAI chat format. */
+export const PROVIDERS = {
+  zai: { label: 'Z.AI (included)', short: 'Z.AI', endpoint: ZAI_ENDPOINT, model: DEFAULT_MODEL, builtin: true },
+  openai: { label: 'OpenAI', short: 'OpenAI', endpoint: 'https://api.openai.com/v1/chat/completions', model: 'gpt-4o-mini', keyHint: 'sk-…' },
+  anthropic: { label: 'Anthropic', short: 'Anthropic', endpoint: 'https://api.anthropic.com/v1/messages', model: 'claude-3-5-haiku-latest', native: 'anthropic', keyHint: 'sk-ant-…' },
+  gemini: { label: 'Google Gemini', short: 'Gemini', endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', model: 'gemini-2.0-flash', keyHint: 'AI…' },
+  openrouter: { label: 'OpenRouter', short: 'OpenRouter', endpoint: 'https://openrouter.ai/api/v1/chat/completions', model: 'openai/gpt-4o-mini', keyHint: 'sk-or-…' },
+  groq: { label: 'Groq', short: 'Groq', endpoint: 'https://api.groq.com/openai/v1/chat/completions', model: 'llama-3.3-70b-versatile', keyHint: 'gsk_…' },
+  mistral: { label: 'Mistral', short: 'Mistral', endpoint: 'https://api.mistral.ai/v1/chat/completions', model: 'mistral-small-latest', keyHint: 'API key' },
+  deepseek: { label: 'DeepSeek', short: 'DeepSeek', endpoint: 'https://api.deepseek.com/chat/completions', model: 'deepseek-chat', keyHint: 'sk-…' },
+  custom: { label: 'Custom (OpenAI-compatible)', short: 'Custom', endpoint: '', model: '', keyHint: 'API key', custom: true },
+};
+
+const PREFS_KEY = 'finanx.assistant.v1';
+export const DEFAULT_PREFS = {
+  provider: 'zai',
+  keys: {},
+  models: {},
+  customEndpoint: '',
+  enabled: true,
+  briefing: true,
+  share: { market: true, watchlist: true, forecasts: true, news: true },
+  saveHistory: true,
+  actions: true,
+  style: 'balanced',
+};
+
+export function loadPrefs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PREFS_KEY) || 'null');
+    if (raw && typeof raw === 'object') {
+      return {
+        ...DEFAULT_PREFS, ...raw,
+        keys: { ...(raw.keys || {}) },
+        models: { ...(raw.models || {}) },
+        share: { ...DEFAULT_PREFS.share, ...(raw.share || {}) },
+      };
+    }
+  } catch { /* corrupt or blocked */ }
+  return { ...DEFAULT_PREFS, keys: {}, models: {}, share: { ...DEFAULT_PREFS.share } };
+}
+
+export function savePrefs(prefs) {
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* storage blocked */ }
+}
+
+let persistHistory = true;
+export function setPersist(value) { persistHistory = Boolean(value); }
+export function clearSavedSessions() {
+  try { localStorage.removeItem(SESSION_KEY); } catch { /* storage blocked */ }
+}
+
 export function newSession(title = 'New chat') {
   const now = Date.now();
   return {
@@ -32,6 +84,7 @@ function trim(sessions) {
 }
 
 export function loadSessions() {
+  if (!persistHistory) return [];
   try {
     const raw = localStorage.getItem(SESSION_KEY);
     if (!raw) return [];
@@ -44,6 +97,7 @@ export function loadSessions() {
 }
 
 export function saveSessions(sessions) {
+  if (!persistHistory) return;
   try {
     localStorage.setItem(SESSION_KEY, JSON.stringify(trim(sessions)));
   } catch {
@@ -133,39 +187,78 @@ export function renderMarkdown(input, isTicker = null) {
   return out.join('');
 }
 
-export async function callZai({ key, model, messages, timeout = 45000, thinking = 'auto' }) {
+function buildRequest({ provider = 'zai', endpoint, key, model, messages, stream, thinking, maxTokens }) {
+  const def = PROVIDERS[provider] || PROVIDERS.custom;
+  const url = (endpoint || def.endpoint || '').trim();
+  const name = (model || def.model || DEFAULT_MODEL).trim();
+  if (!url) throw new Error('no endpoint set');
+  if (def.native === 'anthropic') {
+    const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
+    return {
+      url,
+      init: {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': key.trim(),
+          'anthropic-version': '2023-06-01',
+          'anthropic-dangerous-direct-browser-access': 'true',
+        },
+        body: JSON.stringify({
+          model: name,
+          system,
+          messages: messages.filter((m) => m.role !== 'system'),
+          max_tokens: maxTokens,
+          temperature: 0.6,
+          stream: Boolean(stream),
+        }),
+      },
+    };
+  }
+  const payload = { model: name, messages, stream: Boolean(stream) };
+  if (provider === 'openai') payload.max_completion_tokens = maxTokens;
+  else { payload.max_tokens = maxTokens; payload.temperature = 0.6; }
+  if (provider === 'zai' && thinking === 'off') payload.thinking = { type: 'disabled' };
+  return {
+    url,
+    init: {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key.trim()}` },
+      body: JSON.stringify(payload),
+    },
+  };
+}
+
+async function failure(res) {
+  let detail = `${res.status}`;
+  try {
+    const body = await res.json();
+    detail = body?.error?.message || body?.message || (typeof body?.error === 'string' ? body.error : '') || detail;
+  } catch { /* plain text body */ }
+  return new Error(detail);
+}
+
+function replyText(data) {
+  const content = data?.choices?.[0]?.message?.content ?? data?.content?.[0]?.text;
+  return typeof content === 'string' ? content.trim() : '';
+}
+
+export async function callZai({ key, model, messages, timeout = 45000, thinking = 'auto', provider = 'zai', endpoint = '', maxTokens = 1200 }) {
   if (!key) throw new Error('missing key');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   const send = async (allowThinking) => {
-    const payload = {
-      model: (model || DEFAULT_MODEL).trim(),
-      messages,
-      temperature: 0.6,
-      max_tokens: allowThinking ? 2600 : 1200,
-      stream: false,
-    };
-    if (!allowThinking) payload.thinking = { type: 'disabled' };
-    const res = await fetch(ZAI_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key.trim()}` },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
+    const { url, init } = buildRequest({
+      provider, endpoint, key, model, messages, stream: false,
+      thinking: allowThinking ? 'on' : 'off',
+      maxTokens: allowThinking && provider === 'zai' ? maxTokens + 1400 : maxTokens,
     });
-    if (!res.ok) {
-      let detail = `${res.status}`;
-      try {
-        const body = await res.json();
-        detail = body?.error?.message || body?.message || detail;
-      } catch { /* plain text body */ }
-      throw new Error(detail);
-    }
-    const data = await res.json();
-    const content = data?.choices?.[0]?.message?.content;
-    return typeof content === 'string' ? content.trim() : '';
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    if (!res.ok) throw await failure(res);
+    return replyText(await res.json());
   };
   try {
-    const wantsThinking = thinking !== 'off';
+    const wantsThinking = provider === 'zai' && thinking !== 'off';
     const first = await send(wantsThinking);
     if (first) return first;
     /* The reasoning pass can consume the whole token budget, leaving no answer. */
@@ -180,33 +273,15 @@ export async function callZai({ key, model, messages, timeout = 45000, thinking 
   }
 }
 
-/** Streaming transport: yields text as Z.AI writes it. */
-export async function streamZai({ key, model, messages, timeout = 45000, onDelta }) {
+/** Streaming transport: yields text as the model writes it. */
+export async function streamZai({ key, model, messages, timeout = 45000, onDelta, provider = 'zai', endpoint = '', maxTokens = 1200 }) {
   if (!key) throw new Error('missing key');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
-    const res = await fetch(ZAI_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key.trim()}` },
-      body: JSON.stringify({
-        model: (model || DEFAULT_MODEL).trim(),
-        messages,
-        temperature: 0.6,
-        max_tokens: 1200,
-        stream: true,
-        thinking: { type: 'disabled' },
-      }),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      let detail = `${res.status}`;
-      try {
-        const body = await res.json();
-        detail = body?.error?.message || body?.message || detail;
-      } catch { /* plain text body */ }
-      throw new Error(detail);
-    }
+    const { url, init } = buildRequest({ provider, endpoint, key, model, messages, stream: true, thinking: 'off', maxTokens });
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    if (!res.ok) throw await failure(res);
     if (!res.body) throw new Error('no stream');
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -225,8 +300,8 @@ export async function streamZai({ key, model, messages, timeout = 45000, onDelta
           if (!payload || payload === '[DONE]') continue;
           try {
             const chunk = JSON.parse(payload);
-            const delta = chunk?.choices?.[0]?.delta;
-            const piece = delta?.content;
+            const piece = chunk?.choices?.[0]?.delta?.content
+              ?? (chunk?.type === 'content_block_delta' ? chunk?.delta?.text : undefined);
             if (typeof piece === 'string' && piece) {
               full += piece;
               onDelta && onDelta(piece);

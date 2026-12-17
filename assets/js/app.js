@@ -14,11 +14,13 @@ import engine from './engine.js';
 import { ABOUT, PRIVACY, TERMS, UPDATED } from './legal.js';
 import {
   newSession, loadSessions, saveSessions, renderMarkdown, callZai, streamZai, DEFAULT_MODEL,
+  PROVIDERS, DEFAULT_PREFS, loadPrefs, savePrefs, setPersist, clearSavedSessions,
 } from './chat.js';
 import { ZAI_KEY, ZAI_KEYS, ZAI_MODEL } from './config.js';
 
-/* Assistant keys: the shared key plus any extras, rotated per request. */
-const ASSISTANT_KEYS = (() => {
+/* Assistant connection: the included Z.AI keys, or the visitor's own key for
+   any supported provider. Own keys live only in this browser's storage. */
+const INCLUDED_KEYS = (() => {
   const list = [];
   if (Array.isArray(ZAI_KEYS)) list.push(...ZAI_KEYS);
   if (ZAI_KEY) list.push(ZAI_KEY);
@@ -26,22 +28,59 @@ const ASSISTANT_KEYS = (() => {
 })();
 let keyCursor = 0;
 
+const prefs = loadPrefs();
+setPersist(prefs.saveHistory);
+
+function providerDef() {
+  return PROVIDERS[prefs.provider] || PROVIDERS.zai;
+}
+
+function providerName() {
+  return providerDef().short;
+}
+
+function activeKeys() {
+  if (prefs.provider === 'zai') return INCLUDED_KEYS;
+  const own = String(prefs.keys[prefs.provider] || '').trim();
+  return own ? [own] : [];
+}
+
+function activeModel() {
+  const def = providerDef();
+  return (prefs.models[prefs.provider] || '').trim() || (def.builtin ? (ZAI_MODEL || DEFAULT_MODEL) : def.model);
+}
+
+function activeEndpoint() {
+  return prefs.provider === 'custom' ? prefs.customEndpoint.trim() : '';
+}
+
 function hasAssistant() {
-  return ASSISTANT_KEYS.length > 0;
+  if (!prefs.enabled) return false;
+  if (prefs.provider === 'custom' && !activeEndpoint()) return false;
+  return activeKeys().length > 0;
+}
+
+/* The written briefing needs the model, the market snapshot and the user's say-so. */
+function briefingAllowed() {
+  return hasAssistant() && prefs.briefing && prefs.share.market;
+}
+
+function maxTokensFor() {
+  return prefs.style === 'detailed' ? 2200 : prefs.style === 'concise' ? 700 : 1200;
 }
 
 async function askZai({ messages, timeout = 45000, thinking = 'auto', onDelta = null, onReset = null }) {
-  if (!ASSISTANT_KEYS.length) throw new Error('no key');
-  const start = keyCursor++ % ASSISTANT_KEYS.length;
+  const keys = activeKeys();
+  if (!keys.length) throw new Error('no key');
+  const base = { provider: prefs.provider, endpoint: activeEndpoint(), model: activeModel(), messages, timeout, maxTokens: maxTokensFor() };
+  const start = keyCursor++ % keys.length;
   let lastError = null;
-  for (let i = 0; i < ASSISTANT_KEYS.length; i += 1) {
-    const key = ASSISTANT_KEYS[(start + i) % ASSISTANT_KEYS.length];
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[(start + i) % keys.length];
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        if (typeof onDelta === 'function') {
-          return await streamZai({ key, model: state.assistant.model, messages, timeout, onDelta });
-        }
-        return await callZai({ key, model: state.assistant.model, messages, timeout, thinking });
+        if (typeof onDelta === 'function') return await streamZai({ ...base, key, onDelta });
+        return await callZai({ ...base, key, thinking });
       } catch (error) {
         lastError = error;
         const retryable = /429|overloaded|1305|rate limit|fetch|network|cors/i.test(error.message || '');
@@ -72,7 +111,6 @@ const state = {
   news: null,
   discoveredMax: 0,
   chat: { sessions: [], activeId: null, busy: false, editing: null, sidebar: null },
-  assistant: { model: ZAI_MODEL || DEFAULT_MODEL },
   charts: [],
   loadToken: 0,
 };
@@ -237,7 +275,7 @@ function refreshBriefPanel(status) {
   const body = document.querySelector('#brief-body');
   if (!body) return;
   const stamp = document.querySelector('#brief-stamp');
-  const aiShown = stamp && /written by Z\.AI|Z\.AI busy|Z\.AI unavailable|writing with/.test(stamp.textContent || '');
+  const aiShown = stamp && /written by|busy|unavailable|writing with/.test(stamp.textContent || '');
   if (status.ranks === lastBriefRanks && Date.now() - lastBriefAt < 20000) return;
   if (aiShown) return;
   lastBriefRanks = status.ranks;
@@ -1252,7 +1290,6 @@ const SETTINGS_SECTIONS = [
 
 function viewSettings() {
   const theme = currentTheme();
-  const keySet = hasAssistant();
   return `
   <div class="view">
     <div class="view-head">
@@ -1276,17 +1313,7 @@ function viewSettings() {
       </div>
     </section>`)}
 
-    ${sectionHtml('assistant', { eyebrow: 'Chat and briefings', title: 'Assistant' }, `
-    <section class="panel">
-      <div class="panel-head"><h3>Finanx Assistant</h3><span class="panel-meta">${keySet ? 'included' : 'cached data only'}</span></div>
-      <div class="panel-body">
-        <p class="prose" style="font-size:var(--text-sm);margin-bottom:var(--space-2)">${keySet ? `Briefings and chat are included: answers come from Z.AI's free <b>${esc(state.assistant.model)}</b> model, with nothing to set up and nothing billed to you.` : 'Model answers are off in this build, so the assistant reads the market and replies from cached data. Nothing to set up either way.'}</p>
-        <p class="scan-status" data-note style="margin-bottom:var(--space-4)">Every answer is built from the market snapshot and your cached forecasts on this device. Without a connection the assistant keeps replying from that same data.</p>
-        <div style="display:flex;flex-wrap:wrap;gap:var(--space-2)">
-          <a class="btn btn-sm btn-primary" href="#/assistant">Open assistant</a>
-        </div>
-      </div>
-    </section>`)}
+    ${sectionHtml('assistant', { eyebrow: 'Chat and briefings', title: 'Assistant' }, `<div class="asst-settings" id="asst-settings">${assistantSettingsHtml()}</div>`)}
 
     ${sectionHtml('cache', { eyebrow: 'Storage', title: 'Cached forecasts' }, `
     <section class="panel">
@@ -1338,6 +1365,205 @@ function viewSettings() {
       </div>
     </section>`)}
   </div>`;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Settings — assistant connection and data access                     */
+/* ------------------------------------------------------------------ */
+
+const SHARE_ROWS = [
+  ['market', 'Market snapshot', 'Index levels, breadth, sectors and the model rankings.'],
+  ['forecasts', 'Cached forecasts', 'Which tickers you have forecasts for and their prices.'],
+  ['news', 'Headlines', 'The titles and publishers of recent stories.'],
+  ['watchlist', 'Watchlist', 'The tickers you have starred.'],
+];
+
+function toggleRow(id, label, hint, on) {
+  return `<label class="toggle-row">
+    <span class="toggle-copy"><strong>${esc(label)}</strong><small>${esc(hint)}</small></span>
+    <input class="switch" type="checkbox" data-pref="${esc(id)}" ${on ? 'checked' : ''} role="switch" />
+  </label>`;
+}
+
+function assistantSettingsHtml() {
+  const def = providerDef();
+  const own = !def.builtin;
+  const keyValue = own ? (prefs.keys[prefs.provider] || '') : '';
+  const live = hasAssistant();
+  const status = !prefs.enabled
+    ? 'Model answers are switched off'
+    : live ? `Connected to ${def.short} · ${activeModel()}` : own ? 'Add a key to turn on model answers' : 'Model answers are unavailable in this build';
+  return `
+    <section class="panel">
+      <div class="panel-head"><h3>Model provider</h3><span class="panel-meta" id="asst-status">${esc(status)}</span></div>
+      <div class="panel-body asst-form">
+        ${toggleRow('enabled', 'Use a model for answers', 'Off means the assistant replies only from cached data on this device.', prefs.enabled)}
+        <div class="field-row">
+          <label class="field"><span>Provider</span>
+            <select class="select" id="asst-provider">
+              ${Object.entries(PROVIDERS).map(([id, p]) => `<option value="${id}" ${id === prefs.provider ? 'selected' : ''}>${esc(p.label)}</option>`).join('')}
+            </select>
+          </label>
+          <label class="field"><span>Model</span>
+            <input class="input" id="asst-model" type="text" spellcheck="false" autocomplete="off" placeholder="${esc(def.model || 'model name')}" value="${esc(prefs.models[prefs.provider] || '')}" ${def.builtin ? 'disabled' : ''} />
+          </label>
+        </div>
+        ${def.custom ? `<label class="field"><span>Endpoint</span>
+          <input class="input" id="asst-endpoint" type="url" spellcheck="false" autocomplete="off" placeholder="https://example.com/v1/chat/completions" value="${esc(prefs.customEndpoint)}" />
+        </label>` : ''}
+        ${own ? `<label class="field"><span>API key</span>
+          <span class="key-row">
+            <input class="input" id="asst-key" type="password" spellcheck="false" autocomplete="off" placeholder="${esc(def.keyHint || 'API key')}" value="${esc(keyValue)}" />
+            <button class="btn btn-sm" id="asst-key-clear" type="button" ${keyValue ? '' : 'disabled'}>Remove</button>
+          </span>
+        </label>` : ''}
+        <p class="scan-status" data-note>${def.builtin
+          ? 'The included Z.AI free-tier model needs nothing from you. Pick another provider to use your own account instead.'
+          : `Your key is saved only in this browser and is sent only to ${def.custom ? 'the endpoint above' : def.short}. It is never sent to Finanx. Providers bill your own account. ${def.native ? 'Calls go straight from the browser.' : ''}`}</p>
+        <div class="asst-actions">
+          <button class="btn btn-sm btn-primary" id="asst-test" type="button">Test connection</button>
+          <a class="btn btn-sm" href="#/assistant">Open assistant</a>
+          <span class="asst-test-result" id="asst-test-result" role="status" aria-live="polite"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h3>Data access</h3><span class="panel-meta">what the model can see</span></div>
+      <div class="panel-body asst-form">
+        <p class="scan-status" data-note>Your messages and anything switched on below are sent from this browser to ${esc(def.custom ? 'your endpoint' : def.short)} with each request. Anything switched off is never included.</p>
+        ${SHARE_ROWS.map(([id, label, hint]) => toggleRow(`share.${id}`, label, hint, prefs.share[id])).join('')}
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h3>Your settings</h3><span class="panel-meta">behaviour and privacy</span></div>
+      <div class="panel-body asst-form">
+        <label class="field"><span>Answer length</span>
+          <span class="segmented" role="group" aria-label="Answer length">
+            ${[['concise', 'Concise'], ['balanced', 'Balanced'], ['detailed', 'Detailed']].map(([id, label]) => `<button type="button" data-style="${id}" aria-pressed="${prefs.style === id}">${label}</button>`).join('')}
+          </span>
+        </label>
+        ${toggleRow('briefing', 'Write the daily brief with the model', 'Needs the market snapshot to be shared. Otherwise the brief is built on device.', prefs.briefing)}
+        ${toggleRow('actions', 'Let the assistant change app settings', 'Short commands like “dark mode” or “pause scan” run in the app.', prefs.actions)}
+        ${toggleRow('saveHistory', 'Save conversations on this device', 'Off keeps chats in memory only and removes saved ones.', prefs.saveHistory)}
+        <div class="asst-actions">
+          <button class="btn btn-sm" id="asst-clear-chats" type="button">Delete all conversations</button>
+          <button class="btn btn-sm" id="asst-reset" type="button">Reset assistant settings</button>
+        </div>
+      </div>
+    </section>`;
+}
+
+function mountAssistantSettings() {
+  const root = $('#asst-settings');
+  if (!root) return;
+  const redraw = () => { root.innerHTML = assistantSettingsHtml(); };
+  const status = () => {
+    const el = $('#asst-status');
+    if (!el) return;
+    const def = providerDef();
+    el.textContent = !prefs.enabled ? 'Model answers are switched off'
+      : hasAssistant() ? `Connected to ${def.short} · ${activeModel()}`
+        : def.builtin ? 'Model answers are unavailable in this build' : 'Add a key to turn on model answers';
+  };
+  const afterChange = () => { savePrefs(prefs); status(); };
+
+  root.addEventListener('change', (e) => {
+    const t = e.target;
+    if (t.id === 'asst-provider') {
+      prefs.provider = t.value;
+      savePrefs(prefs);
+      redraw();
+      return;
+    }
+    if (t.id === 'asst-model') { prefs.models[prefs.provider] = t.value.trim(); afterChange(); return; }
+    if (t.id === 'asst-endpoint') { prefs.customEndpoint = t.value.trim(); afterChange(); return; }
+    if (t.id === 'asst-key') {
+      prefs.keys[prefs.provider] = t.value.trim();
+      savePrefs(prefs);
+      const clear = $('#asst-key-clear');
+      if (clear) clear.disabled = !t.value.trim();
+      status();
+      return;
+    }
+    const pref = t.dataset?.pref;
+    if (!pref) return;
+    const on = t.checked;
+    if (pref.startsWith('share.')) prefs.share[pref.slice(6)] = on;
+    else prefs[pref] = on;
+    if (pref === 'saveHistory') {
+      setPersist(on);
+      if (on) saveSessions(chatSessions());
+      else clearSavedSessions();
+    }
+    if (pref === 'enabled') status();
+    afterChange();
+  });
+
+  root.addEventListener('click', (e) => {
+    const style = e.target.closest('[data-style]');
+    if (style) {
+      prefs.style = style.dataset.style;
+      $$('[data-style]', root).forEach((b) => b.setAttribute('aria-pressed', String(b === style)));
+      savePrefs(prefs);
+      return;
+    }
+    if (e.target.closest('#asst-key-clear')) {
+      prefs.keys[prefs.provider] = '';
+      savePrefs(prefs);
+      redraw();
+      toast('API key removed from this device');
+      return;
+    }
+    if (e.target.closest('#asst-clear-chats')) {
+      state.chat.sessions = [];
+      state.chat.activeId = null;
+      clearSavedSessions();
+      toast('All conversations deleted');
+      return;
+    }
+    if (e.target.closest('#asst-reset')) {
+      const fresh = { ...DEFAULT_PREFS, keys: {}, models: {}, share: { ...DEFAULT_PREFS.share } };
+      Object.keys(prefs).forEach((k) => delete prefs[k]);
+      Object.assign(prefs, fresh);
+      setPersist(true);
+      savePrefs(prefs);
+      redraw();
+      toast('Assistant settings reset');
+      return;
+    }
+    if (e.target.closest('#asst-test')) testConnection();
+  });
+
+  async function testConnection() {
+    const out = $('#asst-test-result');
+    const btn = $('#asst-test');
+    if (!out) return;
+    if (!hasAssistant()) {
+      out.dataset.tone = 'down';
+      out.textContent = prefs.enabled ? 'Add a key first.' : 'Switch on model answers first.';
+      return;
+    }
+    // Take what was typed even if the field never lost focus.
+    const keyEl = $('#asst-key');
+    if (keyEl && keyEl.value.trim() !== prefs.keys[prefs.provider]) { prefs.keys[prefs.provider] = keyEl.value.trim(); savePrefs(prefs); }
+    btn.disabled = true;
+    out.dataset.tone = '';
+    out.textContent = 'Contacting…';
+    const started = performance.now();
+    try {
+      const reply = await askZai({ timeout: 20000, thinking: 'off', messages: [{ role: 'user', content: 'Reply with the single word: ready' }] });
+      out.dataset.tone = 'up';
+      out.textContent = `Working · ${Math.round(performance.now() - started)} ms · “${reply.slice(0, 40)}”`;
+    } catch (error) {
+      out.dataset.tone = 'down';
+      out.textContent = `Failed: ${String(error.message || error).slice(0, 140)}`;
+    } finally {
+      btn.disabled = false;
+    }
+  }
 }
 
 function cachedRows() {
@@ -1434,6 +1660,7 @@ function mountSettings() {
     toast('Cached forecasts cleared from this device');
   });
 
+  mountAssistantSettings();
   loadCacheRows();
   clearInterval(state.cacheTimer);
   state.cacheTimer = setInterval(loadCacheRows, 20000);
@@ -2092,13 +2319,13 @@ function paintBriefText(text, { note = '' } = {}) {
 }
 
 async function ensureAiBriefing(force = false) {
-  if (!hasAssistant() || !state.index) return;
+  if (!briefingAllowed() || !state.index) return;
   const cached = readBriefCache();
-  const hasCache = cached && cached.stamp === state.index.generatedAt && cached.text;
+  const hasCache = cached && cached.stamp === state.index.generatedAt && cached.text && (cached.via || 'zai') === prefs.provider;
   if (!force && hasCache) {
     paintBriefText(cached.text);
     const stamp = document.querySelector('#brief-stamp');
-    if (stamp) stamp.textContent = 'written by Z.AI';
+    if (stamp) stamp.textContent = `written by ${providerName()}`;
     return;
   }
   if (state.briefBusy) return;
@@ -2108,7 +2335,7 @@ async function ensureAiBriefing(force = false) {
   state.briefBusy = true;
   body.setAttribute('data-busy', 'true');
   const stampBusy = document.querySelector('#brief-stamp');
-  if (stampBusy) stampBusy.textContent = 'writing with Z.AI…';
+  if (stampBusy) stampBusy.textContent = `writing with ${providerName()}…`;
   const pick = briefPick();
   const sizeNote = pick ? `The model ranks $${pick.symbol} highest today. Suggested position size is ${pick.size}% of a diversified book.` : '';
   try {
@@ -2124,17 +2351,17 @@ async function ensureAiBriefing(force = false) {
       ],
     });
     try {
-      localStorage.setItem(BRIEF_KEY, JSON.stringify({ stamp: state.index.generatedAt, text }));
+      localStorage.setItem(BRIEF_KEY, JSON.stringify({ stamp: state.index.generatedAt, text, via: prefs.provider }));
     } catch { /* storage full */ }
     const stamp = document.querySelector('#brief-stamp');
-    if (stamp) stamp.textContent = 'written by Z.AI';
+    if (stamp) stamp.textContent = `written by ${providerName()}`;
     paintBriefText(text);
     state.briefRetryAt = 0;
   } catch (error) {
     const busy = /429|overloaded|1305|rate limit|timed out/i.test(error?.message || '');
     const stamp = document.querySelector('#brief-stamp');
-    if (stamp) stamp.textContent = busy ? 'Z.AI busy' : 'Z.AI unavailable';
-    const note = `<p class="brief-note">${busy ? 'Z.AI is busy right now, so this is the on-device summary.' : 'Z.AI could not be reached just now, so this is the on-device summary.'}</p>`;
+    if (stamp) stamp.textContent = busy ? `${providerName()} busy` : `${providerName()} unavailable`;
+    const note = `<p class="brief-note">${busy ? `${providerName()} is busy right now, so this is the on-device summary.` : `${providerName()} could not be reached just now, so this is the on-device summary.`}</p>`;
     const target = document.querySelector('#brief-text');
     if (target && !target.querySelector('.brief-note')) target.insertAdjacentHTML('beforeend', note);
     state.briefRetryAt = Date.now() + 4 * 60 * 1000;
@@ -2148,7 +2375,7 @@ function briefingPanelHtml() {
   return `<section class="panel assistant-panel brief-panel" aria-labelledby="brief-title">
     <div class="panel-head">
       <h3 id="brief-title">Finanx Assistant</h3>
-      <span class="panel-meta" id="brief-stamp">${hasAssistant() ? 'market briefing' : 'on-device summary'}</span>
+      <span class="panel-meta" id="brief-stamp">${briefingAllowed() ? 'market briefing' : 'on-device summary'}</span>
     </div>
     <div class="panel-body brief-body" id="brief-body">
       ${briefCallHtml()}
@@ -2530,12 +2757,11 @@ function sessionListHtml(sessions) {
   const active = state.chat.activeId;
   return sessions.map((s) => `
     <div class="chat-session ${s.id === active ? 'is-active' : ''}">
-      <button class="chat-session-main" type="button" data-chat-open="${esc(s.id)}">
+      <button class="chat-session-main" type="button" data-chat-open="${esc(s.id)}" ${s.id === active ? 'aria-current="true"' : ''}>
         <span class="chat-session-title">${esc(s.title || 'New chat')}</span>
         <span class="chat-session-time">${esc(timeAgo(new Date(s.updatedAt || s.createdAt).toISOString()))}</span>
       </button>
-      <button class="chat-session-act" type="button" data-chat-rename="${esc(s.id)}" aria-label="Rename conversation">✎</button>
-      <button class="chat-session-act" type="button" data-chat-del="${esc(s.id)}" aria-label="Delete conversation">×</button>
+      <button class="chat-icon chat-session-del" type="button" data-chat-del="${esc(s.id)}" aria-label="Delete conversation" title="Delete"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12M10.5 11v5M13.5 11v5"/></svg></button>
     </div>`).join('') || '<p class="chat-sessions-empty">No conversations yet.</p>';
 }
 
@@ -2547,10 +2773,14 @@ function viewAssistant() {
     <div class="chat-layout${state.chat.sidebar === false ? ' is-collapsed' : ''}" id="chat-layout">
       <aside class="chat-list" id="chat-list" aria-label="Conversations">
         <div class="chat-list-head">
-          <span>Conversations</span>
-          <button class="chat-close" id="chat-side-close" type="button" aria-label="Hide conversations" title="Hide conversations">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
-          </button>
+          <span class="chat-list-title">Conversations</span>
+          <div class="chat-list-tools">
+            <button class="chat-icon" id="chat-new" type="button" aria-label="New chat" title="New chat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+            <button class="chat-icon" id="chat-rename" type="button" aria-label="Rename this chat" title="Rename this chat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9a2.1 2.1 0 0 0-3-3L5 17z"/><path d="M14.5 7.5l3 3"/></svg></button>
+            <button class="chat-icon" id="chat-side-close" type="button" aria-label="Hide conversations" title="Hide conversations">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+            </button>
+          </div>
         </div>
         <div class="chat-sessions" id="chat-sessions">${sessionListHtml(sessions)}</div>
         <div class="chat-list-foot">
@@ -2563,8 +2793,6 @@ function viewAssistant() {
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
           </button>
           <h2 id="chat-title">${esc(session?.title || 'New chat')}</h2>
-          <button class="btn btn-sm" id="chat-rename" type="button">Rename</button>
-          <button class="btn btn-sm btn-primary" id="chat-new" type="button">New chat</button>
         </div>
         <div class="chat-log" id="chat-log" aria-live="polite">${chatLogHtml(session)}</div>
         <form class="chat-form" id="chat-form">
@@ -2583,28 +2811,37 @@ function chatIntroHtml() {
   return `<div class="chat-intro">
     <p class="eyebrow">Finanx Assistant</p>
     <h1>Assistant</h1>
-    <p class="chat-intro-sub">${hasAssistant() ? `Answers come from ${esc(state.assistant.model)}, reading the full market snapshot, model output, cached forecasts and headlines. Tickers it names link to their pages.` : 'Model answers are off in this build, so replies come from cached data and on-device analysis.'}</p>
+    <p class="chat-intro-sub">${hasAssistant() ? `Answers come from ${esc(providerName())} ${esc(activeModel())}, reading only the data you have shared in Settings. Tickers it names link to their pages.` : 'Model answers are off, so replies come from cached data and on-device analysis. You can connect a provider in Settings.'}</p>
   </div>`;
 }
 
 function chatSystemPrompt(cachedRows = []) {
-  const cachedLine = cachedRows.length
-    ? `Cached forecasts on this device: ${cachedRows.length}. Newest: ${cachedRows.slice(0, 6).map((row) => `${row.symbol} ${Number.isFinite(row.price) ? `at $${fmtPrice(row.price)}` : ''}`.trim()).join(', ')}.`
-    : 'No forecasts cached on this device yet.';
-  const newsLine = newsItems().length
-    ? `Recent headlines: ${newsItems().slice(0, 6).map((n) => `${n.title} (${n.publisher || 'wire'})`).join(' | ')}.`
-    : 'No headlines loaded.';
-  return [
+  const share = prefs.share;
+  const length = prefs.style === 'concise' ? 'under 90 words' : prefs.style === 'detailed' ? 'up to 380 words with short sections when helpful' : 'under 200 words unless the user asks for depth';
+  const lines = [
     'You are Finanx Assistant, embedded in a browser-based US equity research app.',
-    'Use the supplied snapshot and model output. Do not invent prices, dates or news.',
-    'Reply in markdown, under 200 words unless the user asks for depth. Always write a ticker with a dollar sign, like **$NVDA**, on first mention, and use it for every company you name so the app can link each one to its page.',
-    'Be direct about uncertainty. Never claim a setting changed unless the app reports it.',
+    'Use only the supplied context and model output. Do not invent prices, dates or news. If something was not shared with you, say the user has not shared it.',
+    `Reply in markdown, ${length}. Always write a ticker with a dollar sign, like **$NVDA**, on first mention, and use it for every company you name so the app can link each one to its page.`,
+    'Be direct about uncertainty.',
+    prefs.actions
+      ? 'Never claim a setting changed unless the app reports it.'
+      : 'You cannot change app settings; if asked, tell the user to use Settings.',
     '',
-    'Market context:',
-    briefingContext(),
-    cachedLine,
-    newsLine,
-  ].join('\n');
+  ];
+  if (share.market) lines.push('Market context:', briefingContext());
+  else lines.push('The user has not shared the market snapshot with you.');
+  if (share.forecasts) {
+    lines.push(cachedRows.length
+      ? `Cached forecasts on this device: ${cachedRows.length}. Newest: ${cachedRows.slice(0, 6).map((row) => `${row.symbol} ${Number.isFinite(row.price) ? `at $${fmtPrice(row.price)}` : ''}`.trim()).join(', ')}.`
+      : 'No forecasts cached on this device yet.');
+  }
+  if (share.news) {
+    lines.push(newsItems().length
+      ? `Recent headlines: ${newsItems().slice(0, 6).map((n) => `${n.title} (${n.publisher || 'wire'})`).join(' | ')}.`
+      : 'No headlines loaded.');
+  }
+  if (share.watchlist) lines.push(`The user's watchlist: ${[...state.watch].join(', ') || 'empty'}.`);
+  return lines.join('\n');
 }
 
 function chatCachedLine() {
@@ -2623,7 +2860,7 @@ function offlineReply(text) {
       : 'No stories are loaded in this session yet. The news feed refreshes with the market snapshot.';
   }
   return [
-    `Model answers are off in this build, so this is a read of the cached snapshot rather than a written answer.`,
+    `Model answers are off, so this is a read of the cached snapshot rather than a written answer.`,
     ``,
     `- ${f.spy ? `The ${f.spy.name} is ${fmtPct(f.spy.changePct)} at ${fmtIndex(f.spy.price)}` : 'Index data is loading'}, with ${f.b.advancers || 0} advancers against ${f.b.decliners || 0} decliners.`,
     `- ${Math.round(f.b.above50dma || 0)}% of the universe sits above its 50-day average.`,
@@ -2631,11 +2868,12 @@ function offlineReply(text) {
     ``,
     chatCachedLine(),
     ``,
-    `Open assistant again once model answers are enabled for written answers.`,
+    `Connect a model in Settings for written answers.`,
   ].join('\n');
 }
 
 function applyLocalIntent(text) {
+  if (!prefs.actions) return null;
   const clean = (text || '').trim();
   /* Only short, direct commands are treated as app actions; long questions
      are always answered by the model. */
@@ -2775,8 +3013,8 @@ async function requestReply(session) {
       });
       const ms = performance.now() - started;
       trace.push({
-        label: `Asked Z.AI ${state.assistant.model}`,
-        detail: `${history.length} messages streamed, ${ASSISTANT_KEYS.length} key${ASSISTANT_KEYS.length === 1 ? '' : 's'} available`,
+        label: `Asked ${providerName()} ${activeModel()}`,
+        detail: `${history.length} messages streamed`,
         ms,
       });
       if (index < 0) {
@@ -2788,12 +3026,12 @@ async function requestReply(session) {
     }
   } catch (error) {
     const reason = /fetch|network|cors/i.test(error.message || '')
-      ? 'the connection to Z.AI was blocked or dropped'
+      ? `the connection to ${providerName()} was blocked or dropped`
       : error.message;
-    trace.push({ label: 'Z.AI request failed', detail: reason, ms: 0 });
+    trace.push({ label: `${providerName()} request failed`, detail: reason, ms: 0 });
     session.messages.push({
       role: 'assistant',
-      content: `I could not reach Z.AI (${reason}). Your conversation is saved, so you can try again with Regenerate.`,
+      content: `I could not reach ${providerName()} (${reason}). Your conversation is saved, so you can try again with Regenerate.`,
       trace,
     });
   } finally {
@@ -2912,11 +3150,13 @@ function mountAssistant() {
     chatSessions().unshift(session);
     state.chat.activeId = session.id;
     saveSessions(chatSessions());
+    if (window.innerWidth <= 920) state.chat.sidebar = false;
     render();
   });
 
   $('#chat-rename')?.addEventListener('click', () => {
     const session = activeSession({ create: false });
+    if (window.innerWidth <= 920) setChatSidebar(false);
     if (session) beginRename(session.id);
   });
 
@@ -2926,11 +3166,6 @@ function mountAssistant() {
       state.chat.activeId = open.dataset.chatOpen;
       if (window.innerWidth <= 920) state.chat.sidebar = false;
       render();
-      return;
-    }
-    const rename = e.target.closest('[data-chat-rename]');
-    if (rename) {
-      beginRename(rename.dataset.chatRename);
       return;
     }
     const del = e.target.closest('[data-chat-del]');
