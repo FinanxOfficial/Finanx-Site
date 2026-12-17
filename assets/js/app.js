@@ -36,14 +36,14 @@ async function askZai({ messages, timeout = 45000, thinking = 'auto' }) {
   let lastError = null;
   for (let i = 0; i < ASSISTANT_KEYS.length; i += 1) {
     const key = ASSISTANT_KEYS[(start + i) % ASSISTANT_KEYS.length];
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
         return await callZai({ key, model: state.assistant.model, messages, timeout, thinking });
       } catch (error) {
         lastError = error;
-        const busy = /429|overloaded|1305/i.test(error.message || '');
-        if (!busy || attempt === 1) break;
-        await new Promise((resolve) => setTimeout(resolve, 900));
+        const retryable = /429|overloaded|1305|fetch|network|cors/i.test(error.message || '');
+        if (!retryable || attempt === 2) break;
+        await new Promise((resolve) => setTimeout(resolve, 700 * (attempt + 1)));
       }
     }
   }
