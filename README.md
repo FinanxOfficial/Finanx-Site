@@ -1,121 +1,108 @@
 # Finanx
 
-An ML market terminal for the US equity market: continuous scanning, scoring, forecasting and recommendation, with every model running in the browser. Data comes from yfinance through a scheduled GitHub Actions pipeline, and the whole app is a static PWA served by GitHub Pages.
+A market research workspace for US equities that runs in your browser. It scans more than 800 listings, forecasts each one with a small machine-learning ensemble, and explains the market with news and an optional AI assistant. There is no Finanx server, no account and no tracking.
+
+Live app: https://finanxofficial.github.io/Finanx-Site/
 
 Research tool only. Not investment advice.
 
-## What it does
+## What you get
 
-- **Markets** — one scrolling page with a jump menu: daily brief, news, today's market, live recommendations and movers.
-- **Discover** — scan controls, the names indexed most recently, recommended and opportunistic setups, watchlist-driven ideas, and news.
-- **Stock pages** — price action, a 90-day projection with an empirical 80% cone, per-horizon moves, ensemble weights, feature drivers, a held-out backtest, statistics and peers.
-- **News** — publisher stories with pictures, attribution and links to the original article, plus the companies involved.
-- **Assistant** — a chat with saved sessions, market context and model-written answers through Z.AI's free tier.
-- **Watchlist** — starred names with aggregate stats, stored on the device.
-- **Settings and legal** — cache preview, theme, dedicated About, Terms and Privacy pages.
+- **Markets**: daily brief, news, today's market, recommendations and movers, with a jump menu.
+- **Discover**: scan controls, newly indexed names, recommended and opportunistic setups, news.
+- **Stock pages**: price chart, 90-day projection with an 80% cone, per-horizon moves, drivers, a held-out backtest, stats and peers.
+- **Assistant**: chat with saved conversations. Use the built-in Z.AI model or your own OpenAI, Anthropic, Gemini, OpenRouter, Groq, Mistral, DeepSeek or custom key.
+- **Watchlist**: starred names, stored on your device.
+- **Settings**: theme, assistant and data-access controls, cached forecasts, offline status, About.
 
-## Architecture
+## Use it
 
+1. Open the live app. Nothing to sign up for.
+2. Press `/` or Ctrl/Cmd+K to search a ticker, or browse Markets and Discover.
+3. Star names to build a watchlist.
+4. Ask the Assistant things like "What is driving the market today?" or "Compare NVDA and AMD". It also handles commands such as "dark mode", "pause scan" and "add TSLA to watchlist".
+5. To use your own AI account, go to Settings, Assistant, pick a provider and paste a key.
+
+Install as an app: in Chrome or Edge use the install icon in the address bar; on iOS use Share, then Add to Home Screen.
+
+## Install and run your own copy
+
+Option 1: fork on GitHub (recommended)
+1. Fork this repo.
+2. Settings, Pages, set the source to GitHub Actions.
+3. Settings, Actions, allow workflows with read and write permission.
+4. Run the workflows "Refresh price history" then "Deploy to GitHub Pages" once. Data then refreshes on its own schedule.
+
+Option 2: run locally
+```bash
+git clone https://github.com/FinanxOfficial/Finanx-Site.git
+cd Finanx-Site
+python3 -m http.server 8123      # open http://localhost:8123
 ```
-yfinance ──► GitHub Actions ──► JSON snapshots ──► GitHub Pages ──► Service worker
-                  (cron)           (data/)          (static)          (offline shell)
-                                                                          │
-                                                              Web Worker ─┴─ ML ensemble
-                                                                          │
-                                                              Engine loop ─┴─ continuous ranking
-```
+It must be served over HTTP, not opened as a file, because it uses ES modules, a Web Worker and a service worker.
 
-There is no Finanx server and no Finanx account. The browser downloads price history once per symbol and fits the models locally, so scoring a ticker costs no network round trip and no inference bill. Assistant calls go straight from the browser to Z.AI with the shared key in `assets/js/config.js`.
-
-| Layer | Choice | Why |
-| --- | --- | --- |
-| Shell | Static HTML, CSS, ES modules | Nothing to hydrate, first paint from cache |
-| Charts | Hand-written canvas renderer | No 100 KB chart library, full control of the cone and crosshair |
-| Models | Web Worker | Keeps the main thread free while hundreds of tickers are fitted |
-| Engine | Rolling in-page queue | Keeps forecasting after the first pass and re-ranks as results land |
-| Data | JSON snapshots | Cheap to serve, easy to diff, cacheable |
-| Offline | Service worker | Cache-first assets, network-first data |
-
-## Universe discovery
-
-The scanned universe is not a fixed list. Every pipeline run resolves it from three sources and merges them into a registry that only grows:
-
-1. live S&P 500 and Nasdaq-100 membership, including company names and GICS sectors;
-2. everything discovered on earlier runs, persisted in `data/universe.json`;
-3. fresh names surfaced by the Yahoo screeners (most active, gainers, losers), filtered for price and liquidity.
-
-A name found once stays in the scan even if it later leaves an index, so coverage widens over time rather than drifting with the index committee.
-
-## The model
-
-Four components, combined out of sample:
-
-1. **Ridge regression** over 26 standardised technical features — multi-horizon returns, distance from SMA 20/50/200, MACD histogram, RSI and its slope, Bollinger %B, realised volatility and its term structure, volume surge and z-score, ATR, 52-week extremes, gap, intraday range, 20-day skew, return autocorrelation, momentum acceleration and range position.
-2. **Gradient-boosted stumps** — 45 shallow trees fitted to the forward return, which picks up non-linear interactions such as volatility regimes and volume spikes.
-3. **Momentum anchor** — a no-fit baseline blending 5-day, 21-day and acceleration momentum. It carries weight when the learned models disagree in choppy tape.
-4. **Stacked weighting** — information-coefficient weights blended with the simplex weights that minimise out-of-sample squared error, so the combination is estimated rather than assumed.
-
-Validation is walk-forward. Three expanding-window folds train only on the past and score on the block that follows, which is where the ensemble weights and the calibration come from. The final 20% of history is never used for fitting, weighting or calibration; it exists only for the reported metrics and the backtest, which trades non-overlapping 5-day windows.
-
-Calibration is regime aware: the mapping from raw score to expected return is estimated separately in quiet and stressed volatility and shrunk toward the pooled estimate. The forecast cone uses empirical residual quantiles from the walk-forward predictions rather than an assumed normal distribution.
-
-The forecast path decays the 5-day signal with a roughly 3.5-week half-life while uncertainty widens with the square root of time. That is why a 30-day view is a modest drift inside a wide cone, not a straight line to a target.
-
-The score centres on 50 and moves with the expected 30-day return divided by its own residual uncertainty, plus trend confirmation and small valuation and quality adjustments from yfinance fundamentals. Confidence is separate: it measures how consistent the ensemble was out of sample, not how large the expected move is.
-
-## Continuous engine and adaptive learning
-
-A background engine keeps working after the first pass. It holds a rolling queue over the universe, forecasts two tickers at a time, always taking whatever is stalest, and re-ranks the market within seconds of new results. It pauses when the tab is hidden and resumes on visibility.
-
-Each symbol carries state between fits: ensemble weights, calibration and realised information coefficient are stored on the device and blended into the next forecast, so accuracy compounds across visits instead of resetting. Opening a ticker jumps it to the front of the queue and serves the cached forecast immediately.
-
-## Data pipeline
-
-| Workflow | Schedule | Work |
-| --- | --- | --- |
-| `refresh-quotes.yml` | Every 30 min, 13:00–21:00 UTC, Mon–Fri | `fetch_data.py --lite`: quotes, scores, breadth. Writes `index.json` and `status.json` only. |
-| `refresh-history.yml` | 22:10 UTC, Mon–Fri | Full rebuild of price history, plus incremental company profiles (budgeted, so a wide universe fills in over several runs). |
-| `deploy.yml` | On push to `main` | Publishes the repository root to GitHub Pages. |
-
-`fetch_data.py --profiles` enriches company profiles on their own, patching names, sectors and valuation fields into the published snapshot without touching price history. It is useful when Yahoo rate-limits the fundamentals endpoint during a large rebuild.
-
-The lite mode keeps intraday commits small instead of rewriting the full history every half hour.
-
-## Local development
-
+Option 3: rebuild the data yourself
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python scripts/fetch_data.py          # rebuild data/ and company profiles
-python3 -m http.server 8123           # serve from the repo root
+python scripts/fetch_data.py         # full rebuild of data/
+python scripts/fetch_data.py --lite  # quotes, scores and breadth only
+python scripts/fetch_data.py --profiles  # company profiles only
+python scripts/fetch_news.py         # news feed
 ```
 
-Open `http://localhost:8123`. It must be served over HTTP, not opened as a file, because the app uses ES modules, a Web Worker and a service worker.
+## How it works
+
+```
+yfinance + RSS  ->  GitHub Actions (cron)  ->  JSON in data/  ->  GitHub Pages
+                                                                     |
+                      Service worker (offline)  <--  browser  -->  Web Worker: ML ensemble
+                                                                     |
+                                                         Engine: rolling queue and ranking
+```
+
+1. Scheduled jobs collect prices, fundamentals and headlines and commit static JSON.
+2. The browser loads the JSON and fits the models locally in a Web Worker, so no inference bill and no round trip.
+3. An engine forecasts two tickers at a time, stalest first, and re-ranks the market as results land.
+4. Each forecast combines ridge regression on 26 technical features, gradient-boosted stumps, a momentum anchor and stacked weights, validated walk-forward with a held-out final 20%.
+5. The assistant is optional. It sends your message plus only the data you allow to the provider you choose.
+
+Full details are in the wiki pages under [docs/wiki](docs/wiki/Home.md).
+
+## Data sources
+
+| Data | Source | Refresh |
+| --- | --- | --- |
+| Prices, quotes, fundamentals | yfinance (Yahoo Finance) | Quotes every 10 min during the US session, history daily after close |
+| Index membership | S&P 500 and Nasdaq-100 tables, Yahoo screeners | Each full run |
+| News | MarketWatch, Fortune and New York Times RSS | With each quote refresh |
+| Assistant answers | Z.AI free model or your own provider | On request |
+
+Only headline, standfirst, image and attribution are stored for news, and readers are sent to the publisher.
+
+## Privacy
+
+Watchlist, theme, cached forecasts, chat history and any API keys stay in your browser. Assistant requests go straight from your browser to the provider. Settings, Assistant lets you choose exactly which data the model can see and delete saved chats.
 
 ## Project layout
 
 ```
-index.html                 app shell, dialogs, navigation
-manifest.webmanifest       PWA metadata and shortcuts
-sw.js                      cache strategy
-assets/css/style.css       design system, layout, responsive rules
-assets/js/ml.js            features, models, walk-forward validation, calibration, projection
-assets/js/ml-worker.js     worker wrapper
-assets/js/engine.js        continuous forecasting queue, ranking, adaptive state
-assets/js/charts.js        canvas charts and sparklines
-assets/js/api.js           data loading, analysis cache
-assets/js/ui.js            formatting, storage, toasts, session clock
-assets/js/app.js           router, views, mounts, polling
-scripts/fetch_data.py      yfinance to JSON pipeline
-scripts/universe_seed.py   universe discovery and fallback seed
-data/                      generated snapshots (committed)
-.github/workflows/         data refresh and Pages deploy
+index.html, manifest.webmanifest, sw.js   app shell, PWA metadata, offline cache
+assets/css/style.css                      design system
+assets/js/app.js                          router, views, settings, assistant UI
+assets/js/ml.js, ml-worker.js             features, models, validation, projection
+assets/js/engine.js                       continuous forecasting queue and ranking
+assets/js/chat.js                         assistant providers, preferences, sessions
+assets/js/{api,cache,charts,ui,patch,legal,config}.js
+scripts/                                  fetch_data.py, fetch_news.py, universe_seed.py, name_hints.py
+data/                                     generated JSON snapshots
+.github/workflows/                        data refresh and Pages deploy
+docs/wiki/                                full documentation
 ```
 
-## Notes and limits
+## Limits
 
-- Snapshot prices are end-of-day closes plus the latest quote yfinance returns; during the session the tape can lag by a few minutes.
-- Forecasts are probabilistic. The cone is the honest part: a 90-day view on a high-volatility name can span tens of percent either way.
-- Backtests cover a short held-out window per ticker, so hit rates and Sharpe ratios are indicative, not evidence of a durable edge.
-- The model has no news, earnings-timing or macro inputs. It sees price and volume only, plus a light valuation and quality adjustment.
-- Company descriptions depend on Yahoo's fundamentals endpoint. The pipeline fills them in over successive runs when that endpoint rate-limits, and the UI degrades cleanly until then.
+- Prices can lag a few minutes during the session.
+- Forecasts are probabilistic and the models see price and volume only, plus light valuation inputs. No news, earnings timing or macro data.
+- Backtests are short and indicative, not proof of an edge.
+- The built-in Z.AI key lives in the public `assets/js/config.js`. Use your own key in Settings, or replace it in your fork.
