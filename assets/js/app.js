@@ -15,7 +15,40 @@ import { ABOUT, PRIVACY, TERMS, UPDATED } from './legal.js';
 import {
   newSession, loadSessions, saveSessions, renderMarkdown, callZai, DEFAULT_MODEL,
 } from './chat.js';
-import { ZAI_KEY, ZAI_MODEL } from './config.js';
+import { ZAI_KEY, ZAI_KEYS, ZAI_MODEL } from './config.js';
+
+/* Assistant keys: the shared key plus any extras, rotated per request. */
+const ASSISTANT_KEYS = (() => {
+  const list = [];
+  if (Array.isArray(ZAI_KEYS)) list.push(...ZAI_KEYS);
+  if (ZAI_KEY) list.push(ZAI_KEY);
+  return list.map((k) => String(k || '').trim()).filter(Boolean);
+})();
+let keyCursor = 0;
+
+function hasAssistant() {
+  return ASSISTANT_KEYS.length > 0;
+}
+
+async function askZai({ messages, timeout = 45000, thinking = 'auto' }) {
+  if (!ASSISTANT_KEYS.length) throw new Error('no key');
+  const start = keyCursor++ % ASSISTANT_KEYS.length;
+  let lastError = null;
+  for (let i = 0; i < ASSISTANT_KEYS.length; i += 1) {
+    const key = ASSISTANT_KEYS[(start + i) % ASSISTANT_KEYS.length];
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        return await callZai({ key, model: state.assistant.model, messages, timeout, thinking });
+      } catch (error) {
+        lastError = error;
+        const busy = /429|overloaded|1305/i.test(error.message || '');
+        if (!busy || attempt === 1) break;
+        await new Promise((resolve) => setTimeout(resolve, 900));
+      }
+    }
+  }
+  throw lastError || new Error('no key');
+}
 
 const state = {
   index: null,
@@ -33,7 +66,7 @@ const state = {
   news: null,
   discoveredMax: 0,
   chat: { sessions: [], activeId: null, busy: false, editing: null, sidebar: null },
-  assistant: { key: ZAI_KEY, model: ZAI_MODEL || DEFAULT_MODEL },
+  assistant: { model: ZAI_MODEL || DEFAULT_MODEL },
   charts: [],
   loadToken: 0,
 };
@@ -1220,7 +1253,7 @@ function clockOf(ms) {
 
 function viewSettings() {
   const theme = currentTheme();
-  const keySet = Boolean(state.assistant.key);
+  const keySet = hasAssistant();
   return `
   <div class="view">
     <div class="view-head">
@@ -2003,20 +2036,23 @@ function briefingContext() {
     `Sectors: ${f.sectors.map((s) => `${s.name} ${fmtPct(s.changePct)}`).join(', ')}.`,
     `Model rankings: ${fmtPicks || 'not ready'}.`,
     `Watchlist: ${f.watch.join(', ') || 'empty'}.`,
+    `Cached forecasts on this device: ${(state.cacheRows || []).length}. Scanner scored ${engine.status().scanned || 0} of ${engine.status().universe || f.d.stocks.length} names.`,
+    `Headlines: ${newsItems().slice(0, 5).map((n) => `${n.title} (${n.publisher || 'wire'})`).join(' | ') || 'none loaded'}.`,
   ].join('\n');
 }
 
 async function ensureAiBriefing(force = false) {
-  if (!state.assistant.key || !state.index) return;
+  if (!hasAssistant() || !state.index) return;
   const cached = readBriefCache();
   if (!force && cached && cached.stamp === state.index.generatedAt && cached.text) return;
   const body = $('#brief-body');
   if (body) body.setAttribute('data-busy', 'true');
+  const stampBusy = $('#brief-stamp');
+  if (stampBusy) stampBusy.textContent = 'writing with Z.AI…';
   try {
-    const text = await callZai({
-      key: state.assistant.key,
-      model: state.assistant.model,
+    const text = await askZai({
       timeout: 30000,
+      thinking: 'off',
       messages: [
         {
           role: 'system',
@@ -2033,10 +2069,16 @@ async function ensureAiBriefing(force = false) {
       target.innerHTML = renderMarkdown(text);
       const stamp = $('#brief-stamp');
       if (stamp) stamp.textContent = 'written by Z.AI';
+      target.querySelector('.brief-note')?.remove();
     }
-  } catch {
+  } catch (error) {
+    const busy = /429|overloaded|1305|timed out/i.test(error?.message || '');
     const stamp = $('#brief-stamp');
-    if (stamp) stamp.textContent = 'on-device summary';
+    if (stamp) stamp.textContent = busy ? 'Z.AI busy' : 'Z.AI unavailable';
+    const target = $('#brief-body');
+    if (target && !target.querySelector('.brief-note')) {
+      target.insertAdjacentHTML('beforeend', `<p class="brief-note">${busy ? 'Z.AI is busy right now, so this is the on-device summary.' : 'Z.AI could not be reached just now, so this is the on-device summary.'} Use Rewrite with AI to try again.</p>`);
+    }
   } finally {
     const bodyNow = $('#brief-body');
     if (bodyNow) bodyNow.removeAttribute('data-busy');
@@ -2047,12 +2089,12 @@ function briefingPanelHtml() {
   return `<section class="panel assistant-panel" aria-labelledby="brief-title">
     <div class="panel-head">
       <h2 id="brief-title">Finanx Assistant</h2>
-      <span class="panel-meta" id="brief-stamp">${state.assistant.key ? 'market briefing' : 'on-device summary'}</span>
+      <span class="panel-meta" id="brief-stamp">${hasAssistant() ? 'market briefing' : 'on-device summary'}</span>
     </div>
     <div class="panel-body brief-body" id="brief-body">${renderMarkdown(briefingText())}</div>
     <div class="panel-foot">
       <a class="btn btn-sm btn-primary" href="#/assistant">Open assistant</a>
-      ${state.assistant.key ? `<button class="btn btn-sm" id="brief-refresh" type="button">Rewrite with AI</button>` : ''}
+      ${hasAssistant() ? `<button class="btn btn-sm" id="brief-refresh" type="button">Rewrite with AI</button>` : ''}
     </div>
   </section>`;
 }
@@ -2304,6 +2346,23 @@ function touchSession(session) {
   saveSessions(sessions);
 }
 
+function fmtTraceMs(ms) {
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.max(1, Math.round(ms))}ms`;
+}
+
+function chatTraceHtml(msg) {
+  const steps = msg.trace || [];
+  if (!steps.length) return '';
+  const total = steps.reduce((sum, step) => sum + (Number(step.ms) || 0), 0);
+  return `<details class="chat-thoughts">
+    <summary><span class="ct-dot" aria-hidden="true"></span>Thought for ${fmtTraceMs(total)} · ${steps.length} step${steps.length === 1 ? '' : 's'}</summary>
+    <ol class="ct-list">
+      ${steps.map((step) => `<li><span class="ct-label">${esc(step.label)}</span>${step.detail ? `<span class="ct-detail">${esc(step.detail)}</span>` : ''}<span class="ct-ms">${fmtTraceMs(Number(step.ms) || 0)}</span></li>`).join('')}
+    </ol>
+  </details>`;
+}
+
 function chatMessageHtml(msg, index) {
   if (msg.role === 'user') {
     return `<div class="chat-msg is-user" data-msg="${index}">
@@ -2318,6 +2377,7 @@ function chatMessageHtml(msg, index) {
   return `<div class="chat-msg is-ai" data-msg="${index}">
     <div class="chat-avatar" aria-hidden="true">F</div>
     <div class="chat-bubble">
+      ${chatTraceHtml(msg)}
       <div class="chat-text">${renderMarkdown(msg.content)}</div>
       <div class="chat-tools">
         <button class="chat-tool" type="button" data-chat-copy="${index}">Copy</button>
@@ -2329,9 +2389,9 @@ function chatMessageHtml(msg, index) {
 
 function chatLogHtml(session) {
   if (!session || !session.messages.length) {
-    return `<div class="chat-empty">
+    return `${chatIntroHtml()}<div class="chat-empty">
       <h3>Ask about the market</h3>
-      <p>Finanx Assistant reads the same snapshot as the app: indices, breadth, sector moves, model rankings and your watchlist. Every ticker it names links to its page.</p>
+      <p>Ask about a stock, the market, or an app setting. Every ticker it names links to its page.</p>
       <div class="chat-suggest">${[
         'What is driving the market today?',
         'Which names does the model rank highest?',
@@ -2340,7 +2400,7 @@ function chatLogHtml(session) {
       ].map((q) => `<button class="chip chip-btn" type="button" data-chat-suggest="${esc(q)}">${esc(q)}</button>`).join('')}</div>
     </div>`;
   }
-  return session.messages.map(chatMessageHtml).join('') + (state.chat.busy ? `<div class="chat-msg is-ai"><div class="chat-avatar" aria-hidden="true">F</div><div class="chat-bubble"><span class="chat-typing"><i></i><i></i><i></i></span></div></div>` : '');
+  return chatIntroHtml() + session.messages.map(chatMessageHtml).join('') + (state.chat.busy ? `<div class="chat-msg is-ai"><div class="chat-avatar" aria-hidden="true">F</div><div class="chat-bubble"><span class="chat-typing"><i></i><i></i><i></i></span></div></div>` : '');
 }
 
 function sessionListHtml(sessions) {
@@ -2359,21 +2419,8 @@ function sessionListHtml(sessions) {
 function viewAssistant() {
   const session = activeSession();
   const sessions = chatSessions();
-  const keySet = Boolean(state.assistant.key);
   return `
   <div class="view chat-view">
-    <div class="view-head">
-      <div>
-        <p class="eyebrow">Finanx Assistant</p>
-        <h1>Assistant</h1>
-        <p class="view-sub">${keySet ? `Answers come from ${esc(state.assistant.model)}, included with Finanx.` : 'Running on cached data and on-device analysis. Model answers switch on with a shared key.'}</p>
-      </div>
-      <div class="view-actions">
-        <button class="btn btn-sm btn-primary" id="chat-new" type="button">New chat</button>
-        <a class="btn btn-sm" href="#/settings">Settings</a>
-      </div>
-    </div>
-
     <div class="chat-layout${state.chat.sidebar === false ? ' is-collapsed' : ''}" id="chat-layout">
       <aside class="chat-list" id="chat-list" aria-label="Conversations">
         <div class="chat-list-head">
@@ -2383,6 +2430,9 @@ function viewAssistant() {
           </button>
         </div>
         <div class="chat-sessions" id="chat-sessions">${sessionListHtml(sessions)}</div>
+        <div class="chat-list-foot">
+          <a class="chat-list-link" href="#/settings">Settings</a>
+        </div>
       </aside>
       <section class="chat-main">
         <div class="chat-head">
@@ -2391,6 +2441,7 @@ function viewAssistant() {
           </button>
           <h2 id="chat-title">${esc(session?.title || 'New chat')}</h2>
           <button class="btn btn-sm" id="chat-rename" type="button">Rename</button>
+          <button class="btn btn-sm btn-primary" id="chat-new" type="button">New chat</button>
         </div>
         <div class="chat-log" id="chat-log" aria-live="polite">${chatLogHtml(session)}</div>
         <form class="chat-form" id="chat-form">
@@ -2398,14 +2449,27 @@ function viewAssistant() {
           <textarea class="input chat-input" id="chat-input" rows="2" placeholder="Ask about a stock, the market, or change a setting" ${state.chat.busy ? 'disabled' : ''}></textarea>
           <button class="btn btn-primary" type="submit" id="chat-send" ${state.chat.busy ? 'disabled' : ''}>Send</button>
         </form>
-        ${keySet ? '' : `<p class="chat-hint">Model answers are off for this build, so replies come from cached data and on-device analysis.</p>`}
+        ${hasAssistant() ? '' : `<p class="chat-hint">Model answers are off in this build, so replies come from cached data and on-device analysis.</p>`}
       </section>
     </div>
   </div>`;
 }
 
+function chatIntroHtml() {
+  return `<div class="chat-intro">
+    <p class="eyebrow">Finanx Assistant</p>
+    <h1>Assistant</h1>
+    <p class="chat-intro-sub">${hasAssistant() ? `Answers come from ${esc(state.assistant.model)}, reading the full market snapshot, model output, cached forecasts and headlines. Tickers it names link to their pages.` : 'Running on cached data and on-device analysis.'}</p>
+  </div>`;
+}
 
-function chatSystemPrompt() {
+function chatSystemPrompt(cachedRows = []) {
+  const cachedLine = cachedRows.length
+    ? `Cached forecasts on this device: ${cachedRows.length}. Newest: ${cachedRows.slice(0, 6).map((row) => `${row.symbol} ${Number.isFinite(row.price) ? `at $${fmtPrice(row.price)}` : ''}`.trim()).join(', ')}.`
+    : 'No forecasts cached on this device yet.';
+  const newsLine = newsItems().length
+    ? `Recent headlines: ${newsItems().slice(0, 6).map((n) => `${n.title} (${n.publisher || 'wire'})`).join(' | ')}.`
+    : 'No headlines loaded.';
   return [
     'You are Finanx Assistant, embedded in a browser-based US equity research app.',
     'Use the supplied snapshot and model output. Do not invent prices, dates or news.',
@@ -2414,6 +2478,8 @@ function chatSystemPrompt() {
     '',
     'Market context:',
     briefingContext(),
+    cachedLine,
+    newsLine,
   ].join('\n');
 }
 
@@ -2433,7 +2499,7 @@ function offlineReply(text) {
       : 'No stories are loaded in this session yet. The news feed refreshes with the market snapshot.';
   }
   return [
-    `Running without a model key, so this is a read of the cached snapshot rather than a written answer.`,
+    `Model answers are off in this build, so this is a read of the cached snapshot rather than a written answer.`,
     ``,
     `- ${f.spy ? `The ${f.spy.name} is ${fmtPct(f.spy.changePct)} at ${fmtIndex(f.spy.price)}` : 'Index data is loading'}, with ${f.b.advancers || 0} advancers against ${f.b.decliners || 0} decliners.`,
     `- ${Math.round(f.b.above50dma || 0)}% of the universe sits above its 50-day average.`,
@@ -2441,7 +2507,7 @@ function offlineReply(text) {
     ``,
     chatCachedLine(),
     ``,
-    `Add a Z.AI key in settings for full conversational answers.`,
+    `Open assistant again once model answers are enabled for written answers.`,
   ].join('\n');
 }
 
@@ -2512,34 +2578,53 @@ function renderChatPanels() {
 async function requestReply(session) {
   state.chat.busy = true;
   renderChatPanels();
+
+  const trace = [];
+  const timed = async (label, detail, fn) => {
+    const started = performance.now();
+    const value = await fn();
+    const ms = performance.now() - started;
+    trace.push({ label, detail: typeof detail === 'function' ? detail(value) : detail, ms });
+    return value;
+  };
+
   const lastUser = [...session.messages].reverse().find((m) => m.role === 'user');
-  const intent = lastUser ? applyLocalIntent(lastUser.content) : null;
+  const intent = lastUser
+    ? await timed('Checked for an app action', 'theme, scan, watchlist', async () => applyLocalIntent(lastUser.content))
+    : null;
+
   if (intent) {
-    session.messages.push({ role: 'assistant', content: intent });
+    session.messages.push({ role: 'assistant', content: intent, trace });
     state.chat.busy = false;
     touchSession(session);
     renderChatPanels();
     return;
   }
+
   try {
-    if (!state.assistant.key) {
-      session.messages.push({ role: 'assistant', content: offlineReply(session.messages[session.messages.length - 1]?.content || '') });
+    const rows = await timed('Read cached forecasts', (r) => `${(r || []).length} on this device`, () => listForecasts());
+    const cached = (rows || []).filter((row) => Number.isFinite(row.savedAt));
+    const context = await timed('Built market context', (text) => `${Math.round(text.length / 100) / 10}k characters`, async () => chatSystemPrompt(cached));
+
+    if (!hasAssistant()) {
+      const reply = await timed('Composed a reply on device', 'no model key', async () => offlineReply(lastUser?.content || ''));
+      session.messages.push({ role: 'assistant', content: reply, trace });
     } else {
       const history = session.messages.slice(-14).map((m) => ({ role: m.role, content: m.content }));
-      const reply = await callZai({
-        key: state.assistant.key,
-        model: state.assistant.model,
-        messages: [{ role: 'system', content: chatSystemPrompt() }, ...history],
-      });
-      session.messages.push({ role: 'assistant', content: reply });
+      const reply = await timed(`Asked Z.AI ${state.assistant.model}`, `${history.length} messages, ${ASSISTANT_KEYS.length} key${ASSISTANT_KEYS.length === 1 ? '' : 's'} available`, () => askZai({
+        messages: [{ role: 'system', content: context }, ...history],
+      }));
+      session.messages.push({ role: 'assistant', content: reply, trace });
     }
   } catch (error) {
     const reason = /fetch|network|cors/i.test(error.message || '')
       ? 'the connection to Z.AI was blocked or dropped'
       : error.message;
+    trace.push({ label: 'Z.AI request failed', detail: reason, ms: 0 });
     session.messages.push({
       role: 'assistant',
       content: `I could not reach Z.AI (${reason}). Your conversation is saved, so you can try again with Regenerate.`,
+      trace,
     });
   } finally {
     state.chat.busy = false;

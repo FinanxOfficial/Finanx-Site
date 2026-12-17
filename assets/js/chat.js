@@ -122,21 +122,23 @@ export function renderMarkdown(input) {
   return out.join('');
 }
 
-export async function callZai({ key, model, messages, timeout = 45000 }) {
+export async function callZai({ key, model, messages, timeout = 45000, thinking = 'auto' }) {
   if (!key) throw new Error('missing key');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
-  try {
+  const send = async (allowThinking) => {
+    const payload = {
+      model: (model || DEFAULT_MODEL).trim(),
+      messages,
+      temperature: 0.6,
+      max_tokens: allowThinking ? 2600 : 1200,
+      stream: false,
+    };
+    if (!allowThinking) payload.thinking = { type: 'disabled' };
     const res = await fetch(ZAI_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key.trim()}` },
-      body: JSON.stringify({
-        model: (model || DEFAULT_MODEL).trim(),
-        messages,
-        temperature: 0.6,
-        max_tokens: 900,
-        stream: false,
-      }),
+      body: JSON.stringify(payload),
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -149,8 +151,16 @@ export async function callZai({ key, model, messages, timeout = 45000 }) {
     }
     const data = await res.json();
     const content = data?.choices?.[0]?.message?.content;
-    if (typeof content !== 'string' || !content.trim()) throw new Error('empty reply');
-    return content.trim();
+    return typeof content === 'string' ? content.trim() : '';
+  };
+  try {
+    const wantsThinking = thinking !== 'off';
+    const first = await send(wantsThinking);
+    if (first) return first;
+    /* The reasoning pass can consume the whole token budget, leaving no answer. */
+    const second = await send(false);
+    if (second) return second;
+    throw new Error('empty reply');
   } catch (error) {
     if (controller.signal.aborted) throw new Error('request timed out');
     throw error;
