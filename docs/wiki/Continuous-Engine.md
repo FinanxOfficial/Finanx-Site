@@ -21,6 +21,7 @@
 - Status reads "N tickers forecast, up to date", "Refreshing forecasts, N left" or "Scan paused".
 
 ## Batches and expiry
+- The pipeline stages 2000 names an hour as ten batches of 200. The browser reveals them 200 at a time.
 - The queue holds names that are unforecasted or expired, 200 at a time, unforecasted first and then the stalest.
 - Fresh forecasts are never re-queued. A forecast joins the list again only when its 12 hours run out or its price drifts too far.
 - New market snapshots do not reset forecasts. Names added to the universe by the pipeline are picked up automatically.

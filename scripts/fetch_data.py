@@ -360,7 +360,7 @@ def run_profile_backfill():
 
 POOL = DATA / "pool"
 POOL_BATCH = 200
-POOL_PER_RUN = int(os.environ.get("FINANX_POOL_BATCHES", "3"))
+POOL_PER_RUN = int(os.environ.get("FINANX_POOL_BATCHES", "10"))  # 10 x 200 = 2000 names per download
 
 
 def stage_pool(known):
@@ -373,13 +373,13 @@ def stage_pool(known):
     """
     POOL.mkdir(parents=True, exist_ok=True)
     manifest_path = POOL / "manifest.json"
-    manifest = {"batches": [], "symbols": []}
+    manifest = {"batches": [], "symbols": [], "rejected": []}
     if manifest_path.exists():
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except Exception:
             pass
-    staged = set(manifest.get("symbols", []))
+    staged = set(manifest.get("symbols", [])) | set(manifest.get("rejected", []))
     wanted = POOL_PER_RUN * POOL_BATCH
     # Over-ask: a share of listed names fail the liquidity screen.
     candidates = discover_from_listings(set(known) | staged, limit=wanted * 3)
@@ -388,12 +388,15 @@ def stage_pool(known):
         return
     frames = build_frames(list(candidates))
     rows = []
+    rejected = []
     for sym, meta in candidates.items():
         df = frames.get(sym)
         if df is None or len(df) < 120:
+            rejected.append(sym)
             continue
         q = summarize(df, {"symbol": sym, "name": meta.get("name"), "sector": None, "kind": "stock"})
         if not (q.get("price") or 0) >= 2 or not (q.get("avgVolume") or 0) >= 150_000:
+            rejected.append(sym)
             continue
         hist = {
             "symbol": sym,
@@ -416,6 +419,8 @@ def stage_pool(known):
         write_json(POOL / name, {"generatedAt": stamp, "stocks": chunk})
         manifest["batches"].append({"file": name, "count": len(chunk)})
         manifest["symbols"].extend(r["symbol"] for r in chunk)
+    # Remember screened-out names so later runs never download them again.
+    manifest["rejected"] = sorted(set(manifest.get("rejected", [])) | set(rejected))
     manifest["generatedAt"] = stamp
     write_json(manifest_path, manifest)
     print(f"pool: staged {len(rows)} names, {len(manifest['batches'])} batches total")
@@ -424,6 +429,11 @@ def stage_pool(known):
 def main():
     # --lite refreshes quotes, scores and breadth only: small, fast commits for
     # the intraday schedule. Full runs rewrite price history and profiles.
+    if "--pool" in sys.argv:
+        registry = json.loads((DATA / "universe.json").read_text(encoding="utf-8")).get("symbols", [])
+        known = {x if isinstance(x, str) else x.get("symbol") for x in registry}
+        stage_pool(known)
+        return
     if "--profiles" in sys.argv:
         run_profile_backfill()
         return
@@ -602,10 +612,6 @@ def main():
     if not lite:
         write_json(DATA / "fundamentals.json", {"generatedAt": generated, "profiles": profiles})
         save_registry(universe)
-        try:
-            stage_pool(universe)
-        except Exception as exc:  # pragma: no cover - network
-            print(f"pool staging skipped: {exc}", file=sys.stderr)
     write_json(DATA / "status.json", status_payload)
 
     print(f"wrote {len(stocks)} stocks, {len(indices)} indices, {len(profiles)} profiles")

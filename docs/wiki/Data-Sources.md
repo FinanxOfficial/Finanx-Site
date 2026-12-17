@@ -4,7 +4,7 @@
 | --- | --- |
 | Prices, quotes, volume, fundamentals | yfinance, which reads Yahoo Finance |
 | Index membership | Live S&P 500 and Nasdaq-100 tables |
-| Reserve batches | Nasdaq Trader symbol directories. Each full run stages 3 batches of 200 liquid common stocks (price at least 2, 30-day average volume at least 150,000) under `data/pool`; the browser reveals them one at a time | 
+| Reserve batches | Nasdaq Trader symbol directories. Each hourly run stages up to 10 batches of 200 liquid common stocks (price at least 2, 30-day average volume at least 150,000) under `data/pool`; the browser reveals them one at a time | 
 | Extra names | Yahoo screeners: most active, gainers, losers, filtered for price and liquidity |
 | News | RSS: MarketWatch, Fortune, New York Times Business |
 | Assistant | Z.AI free model, or the provider you connect |

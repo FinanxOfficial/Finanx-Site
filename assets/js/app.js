@@ -754,13 +754,15 @@ function viewMarkets() {
     ${sectionHtml('market', { eyebrow: 'Live snapshot', title: 'Today’s market', meta: `Indices, the S&P 500 trend, breadth and sector performance for the ${session.label.toLowerCase()} session.` }, `
     <div class="index-strip stagger card-grid">
       ${d.indices.map((i) => `
-        <article class="index-card">
-          <div>
-            <p class="name">${esc(i.name)}</p>
-            <p class="row"><span class="val">${fmtIndex(i.price)}</span></p>
-            <p class="row">${deltaEl(i.changePct)}<span class="muted" style="font-size:11px;color:var(--text-faint)">${esc(i.symbol.replace('^', ''))}</span></p>
+        <article class="watch-card idx-card">
+          <div class="top">
+            <div style="min-width:0">
+              <div class="sym">${esc(i.name)}</div>
+              <div class="nm">${esc(i.symbol.replace('^', ''))}</div>
+            </div>
           </div>
-          <div class="spark">${sparkline(i.spark, { color: i.changePct >= 0 ? 'var(--up)' : 'var(--down)' })}</div>
+          <div class="px">${fmtIndex(i.price)} ${deltaEl(i.changePct)}</div>
+          <div class="spark">${sparkline(i.spark, { width: 220, height: 34, color: i.changePct >= 0 ? 'var(--up)' : 'var(--down)' })}</div>
         </article>`).join('')}
     </div>
 
