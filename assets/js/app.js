@@ -2323,7 +2323,7 @@ function viewNews() {
       </div>
     </div>
     ${items.length
-      ? `<div class="news-list">${items.map(newsRowHtml).join('<hr class="mini-div">')}</div>`
+      ? `<div class="news-grid news-grid-feed">${items.map((item) => newsCardHtml(item)).join('')}</div>`
       : `<div class="empty"><h3>No stories loaded</h3><p>News arrives with the scheduled data refresh. Check back after the next update.</p></div>`}
     <div class="disclaimer">Headlines, standfirsts and images belong to their publishers and link back to the original story.</div>
   </div>`;
@@ -2744,10 +2744,17 @@ function chatTraceHtml(msg) {
   if (!steps.length) return '';
   const total = steps.reduce((sum, step) => sum + (Number(step.ms) || 0), 0);
   return `<details class="chat-thoughts">
-    <summary><span class="ct-dot" aria-hidden="true"></span>Thought for ${fmtTraceMs(total)} · ${steps.length} step${steps.length === 1 ? '' : 's'}</summary>
-    <ol class="ct-list">
-      ${steps.map((step) => `<li><span class="ct-label">${esc(step.label)}</span>${step.detail ? `<span class="ct-detail">${esc(step.detail)}</span>` : ''}<span class="ct-ms">${fmtTraceMs(Number(step.ms) || 0)}</span></li>`).join('')}
-    </ol>
+    <summary>
+      <span class="ct-dot" aria-hidden="true"></span>
+      <span class="ct-title">Thought process</span>
+      <span class="ct-meta">${fmtTraceMs(total)} · ${steps.length} step${steps.length === 1 ? '' : 's'}</span>
+      <span class="ct-caret" aria-hidden="true"></span>
+    </summary>
+    <div class="ct-body">
+      <ol class="ct-list">
+        ${steps.map((step) => `<li><span class="ct-label">${esc(step.label)}</span>${step.detail ? `<span class="ct-detail">${esc(step.detail)}</span>` : ''}<span class="ct-ms">${fmtTraceMs(Number(step.ms) || 0)}</span></li>`).join('')}
+      </ol>
+    </div>
   </details>`;
 }
 
@@ -2756,7 +2763,7 @@ function liveThoughtsHtml() {
   const done = live ? live.trace : [];
   const steps = done.map((step) => `<li><span class="ct-label">${esc(step.label)}</span>${step.detail ? `<span class="ct-detail">${esc(step.detail)}</span>` : ''}<span class="ct-ms">${fmtTraceMs(Number(step.ms) || 0)}</span></li>`).join('');
   const pending = live && live.pending
-    ? `<li class="is-live"><span class="ct-label">${esc(live.pending)}…</span>${live.thought ? `<span class="ct-detail">${esc(live.thought.replace(/\s+/g, ' ').trim().slice(-260))}</span>` : ''}</li>`
+    ? `<li class="is-live"><span class="ct-label">${esc(live.pending)}…</span>${live.thought ? `<span class="ct-detail">${esc(live.thought.replace(/\s+/g, ' ').trim())}</span>` : ''}</li>`
     : '';
   return `<div class="chat-thoughts is-live"><ol class="ct-list">${steps}${pending}</ol>${live && live.pending ? '' : '<span class="chat-typing"><i></i><i></i><i></i></span>'}</div>`;
 }
@@ -3058,7 +3065,7 @@ async function requestReply(session) {
         renderChatPanels();
       };
       const onThought = (chunk) => {
-        state.chat.live.thought = (state.chat.live.thought + chunk).slice(-1600);
+        state.chat.live.thought += chunk;
         state.chat.live.pending = 'Reasoning';
         if (index < 0) showLive();
       };
@@ -3083,7 +3090,7 @@ async function requestReply(session) {
       });
       const ms = performance.now() - started;
       if (state.chat.live?.thought) {
-        trace.push({ label: 'Reasoning', detail: state.chat.live.thought.replace(/\s+/g, ' ').trim().slice(-220), ms });
+        trace.push({ label: 'Reasoning', detail: state.chat.live.thought.replace(/\s+/g, ' ').trim(), ms });
       }
       trace.push({
         label: `Asked ${providerName()} ${activeModel()}`,

@@ -1092,3 +1092,229 @@ hr.mini-div { margin: var(--space-4) 0; }
     z-index: 14;
   }
 }
+
+/* ==========================================================================
+   Consistency pass: one card grammar, three weights of rule, and a chat
+   surface with real motion. Section rules are strong, card rules are mid,
+   inside-card and metadata rules are quiet.
+   ========================================================================== */
+
+:root {
+  --divider: rgba(255, 255, 255, 0.21);
+  --faint: rgba(255, 255, 255, 0.4);
+  --faint-2: rgba(255, 255, 255, 0.075);
+  --rule-section: 2px;
+}
+html[data-theme='light'] {
+  --divider: rgba(0, 0, 0, 0.22);
+  --faint: rgba(0, 0, 0, 0.72);
+  --faint-2: rgba(0, 0, 0, 0.09);
+}
+
+/* Strong rules belong to the shell and to major sections only. */
+.rail, .topbar, .tabbar { border-color: var(--faint) !important; }
+hr.div { height: var(--rule-section); background: var(--faint); }
+.pulse, .pf-strip { border-block: var(--rule-section) solid var(--faint) !important; }
+
+/* Cards share one padding scale and one gutter rule. */
+.card-grid,
+.news-grid-feed,
+.watch-grid,
+.method-grid {
+  gap: 1px;
+  background: var(--divider);
+}
+.card-grid > *,
+.watch-grid > *,
+.method-grid > *,
+.news-grid-feed > .news-card {
+  background: var(--bg) !important;
+}
+.card-grid > *,
+.watch-grid > *,
+.method-grid > * { padding: var(--space-4) !important; }
+@media (min-width: 720px) {
+  .card-grid > *,
+  .watch-grid > *,
+  .method-grid > * { padding: var(--space-5) !important; }
+}
+.card-grid .stock-card {
+  padding: var(--space-4) !important;
+  background: var(--bg) !important;
+}
+@media (min-width: 720px) {
+  .card-grid .stock-card { padding: var(--space-5) !important; }
+}
+
+/* News rows are the same card as Home, with space on both sides of the rule. */
+.news-grid-feed > .news-card {
+  padding: var(--space-4) 0 !important;
+}
+.news-grid-feed > .news-card:first-child { padding-top: 0 !important; }
+.news-grid-feed > .news-card:last-child { padding-bottom: 0 !important; }
+@media (min-width: 1024px) {
+  .news-grid-feed > .news-card { padding-block: var(--space-5) !important; }
+  .news-grid-feed > .news-card:first-child { padding-top: 0 !important; }
+  .news-grid-feed > .news-card:last-child { padding-bottom: 0 !important; }
+}
+.news-grid-feed .news-copy { padding-block: 0; }
+
+/* Assistant layout: the conversation rail slides rather than disappearing. */
+.chat-layout { transition: grid-template-columns 300ms var(--ease-out); }
+.chat-layout.is-collapsed .chat-list {
+  display: flex !important;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateX(-12px);
+  pointer-events: none;
+}
+@media (min-width: 921px) {
+  .chat-layout { grid-template-columns: 232px minmax(0, 1fr) !important; }
+  .chat-layout.is-collapsed { grid-template-columns: 0 minmax(0, 1fr) !important; }
+  .chat-list {
+    min-width: 0;
+    overflow: hidden;
+    transition: opacity 180ms var(--ease-out), transform 300ms var(--ease-out),
+      visibility 0s linear 0s, padding 300ms var(--ease-out), border-color 300ms var(--ease-out);
+  }
+  .chat-layout.is-collapsed .chat-list {
+    padding-right: 0 !important;
+    border-right-color: transparent !important;
+    transition: opacity 150ms var(--ease-out), transform 300ms var(--ease-out),
+      visibility 0s linear 300ms, padding 300ms var(--ease-out), border-color 300ms var(--ease-out);
+  }
+}
+@media (max-width: 920px) {
+  .chat-layout::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.5);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 13;
+    transition: opacity 220ms var(--ease-out);
+  }
+  .chat-layout:not(.is-collapsed)::before { opacity: 1; pointer-events: auto; }
+  .chat-list {
+    display: flex !important;
+    animation: none !important;
+    opacity: 1;
+    visibility: visible;
+    transform: none;
+    transition: transform 300ms var(--ease-out), opacity 200ms var(--ease-out),
+      visibility 0s linear 0s;
+  }
+  .chat-layout.is-collapsed .chat-list {
+    opacity: 0;
+    visibility: hidden;
+    transform: translateX(-104%);
+    pointer-events: none;
+    transition: transform 280ms var(--ease-out), opacity 160ms var(--ease-out),
+      visibility 0s linear 280ms;
+  }
+}
+
+/* Chat hierarchy: one strong head rule, quiet list rules, no message boxes. */
+.chat-head { border-bottom: var(--rule-section) solid var(--faint) !important; }
+.chat-list-head { border-bottom-color: var(--divider) !important; }
+.chat-list-foot { border-top-color: var(--faint-2) !important; }
+.chat-starters { border-top-color: var(--divider) !important; }
+.chat-starter { border-bottom-color: var(--faint-2) !important; }
+.chat-composer {
+  border: 0 !important;
+  border-top: 1px solid var(--divider) !important;
+  background: transparent !important;
+}
+.chat-msg,
+.chat-bubble,
+.chat-text,
+.chat-thoughts,
+.chat-thoughts summary,
+.ct-list,
+.ct-list li { border: 0 !important; }
+
+/* An open, readable reasoning block with no internal rules. */
+.chat-thoughts {
+  margin: 0 0 var(--space-4) !important;
+  background: transparent !important;
+  overflow: visible !important;
+}
+.chat-thoughts summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 0 var(--space-2) !important;
+  background: transparent !important;
+  font-size: 0.6875rem !important;
+  color: var(--text-muted) !important;
+  cursor: pointer;
+  user-select: none;
+}
+.chat-thoughts summary:hover { color: var(--text) !important; }
+.chat-thoughts .ct-dot { width: 5px; height: 5px; box-shadow: none; }
+.chat-thoughts .ct-title {
+  font-family: var(--font-mono);
+  font-size: 0.625rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+.chat-thoughts .ct-meta {
+  font-family: var(--font-mono);
+  font-size: 0.625rem;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+.chat-thoughts .ct-caret {
+  width: 6px;
+  height: 6px;
+  margin-left: auto;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: rotate(45deg) translateY(-2px);
+  transition: transform 180ms var(--ease-out);
+}
+.chat-thoughts[open] .ct-caret { transform: rotate(-135deg) translateY(-2px); }
+.chat-thoughts .ct-body { padding-bottom: var(--space-1); animation: fade-in 180ms var(--ease-out) both; }
+.chat-thoughts .ct-list {
+  padding: 0 !important;
+  gap: var(--space-3) !important;
+}
+.chat-thoughts .ct-list li {
+  padding: 0 !important;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px var(--space-4);
+  align-items: start;
+}
+.chat-thoughts .ct-label { font-size: 0.6875rem; color: var(--text-muted); }
+.chat-thoughts .ct-detail { font-size: 0.6875rem; line-height: 1.6; color: var(--text-faint); }
+.chat-thoughts .ct-ms { font-size: 0.625rem; color: var(--text-faint); align-self: start; }
+
+/* The composer is an open writing line, not a filled tray. */
+.chat-form {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  gap: var(--space-3) !important;
+}
+.chat-form:focus-within { box-shadow: none !important; }
+.chat-form .chat-input {
+  min-height: 38px !important;
+  padding: 9px 0 10px !important;
+  background: transparent !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--faint-2) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+.chat-form .chat-input:focus { border-bottom-color: var(--primary) !important; }
+.chat-send {
+  width: 36px !important;
+  height: 36px !important;
+  border-radius: var(--radius-sm) !important;
+  margin-bottom: 1px;
+}
+.chat-composer-note { margin-top: 8px !important; }
