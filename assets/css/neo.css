@@ -1424,3 +1424,16 @@ hr.div { height: var(--rule-section); background: var(--faint); }
 .chat-thoughts .ct-detail strong,
 .chat-thoughts .ct-detail a { color: var(--text-muted) !important; }
 .chat-thoughts .ct-detail a { text-decoration: underline; text-underline-offset: 2px; }
+
+/* Grid gaps draw the dividers. A hovered card must keep the page surface,
+   otherwise the divider colour shows through as a large grey block. */
+.card-grid > *:hover,
+.watch-grid > *:hover,
+.method-grid > *:hover,
+.news-grid-feed > .news-card:hover,
+.card-grid > *:focus-within,
+.watch-grid > *:focus-within,
+.method-grid > *:focus-within,
+.news-grid-feed > .news-card:focus-visible {
+  background: var(--bg) !important;
+}
