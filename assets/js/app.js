@@ -2835,16 +2835,45 @@ function chatLogHtml(session) {
   return session.messages.map(chatMessageHtml).join('') + (chatIsBusy(session.id) ? `<div class="chat-msg is-ai"><div class="chat-avatar" aria-hidden="true">F</div><div class="chat-bubble"><div id="chat-live">${liveThoughtsHtml(session.id)}</div></div></div>` : '');
 }
 
+const READ_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.3l2.5 2.5 6.9-7"/></svg>';
+
+function sessionStatusHtml(session) {
+  if (chatIsBusy(session.id)) {
+    return '<span class="chat-session-status is-generating" role="img" aria-label="Generating reply"><span class="chat-status-spinner" aria-hidden="true"></span></span>';
+  }
+  if (session.unread) {
+    return '<span class="chat-session-status is-unread" role="img" aria-label="Unread reply"><span class="chat-status-dot" aria-hidden="true"></span></span>';
+  }
+  return `<span class="chat-session-status is-read" role="img" aria-label="Read">${READ_SVG}</span>`;
+}
+
+function openChatSession(id) {
+  const session = chatSessions().find((s) => s.id === id);
+  if (!session) return;
+  state.chat.activeId = id;
+  if (session.unread) {
+    session.unread = false;
+    saveSessions(chatSessions());
+  }
+  if (window.innerWidth <= 920) state.chat.sidebar = false;
+  if (state.route.name === 'assistant') render();
+  else location.hash = '#/assistant';
+}
+
 function sessionListHtml(sessions) {
   const active = state.chat.activeId;
-  return sessions.map((s) => `
-    <div class="chat-session ${s.id === active ? 'is-active' : ''}">
+  return sessions.map((s) => {
+    const busy = chatIsBusy(s.id);
+    return `
+    <div class="chat-session ${s.id === active ? 'is-active' : ''}${busy ? ' is-generating' : ''}${s.unread ? ' is-unread' : ''}">
+      ${sessionStatusHtml(s)}
       <button class="chat-session-main" type="button" data-chat-open="${esc(s.id)}" ${s.id === active ? 'aria-current="true"' : ''}>
         <span class="chat-session-title">${esc(s.title || 'New chat')}</span>
         <span class="chat-session-time">${esc(timeAgo(new Date(s.updatedAt || s.createdAt).toISOString()))}</span>
       </button>
       <button class="chat-icon chat-session-del" type="button" data-chat-del="${esc(s.id)}" aria-label="Delete conversation" title="Delete"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12M10.5 11v5M13.5 11v5"/></svg></button>
-    </div>`).join('') || '<p class="chat-sessions-empty">No conversations yet.</p>';
+    </div>`;
+  }).join('') || '<p class="chat-sessions-empty">No conversations yet.</p>';
 }
 
 const SEND_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5.5 11.5L12 5l6.5 6.5"/></svg>';
@@ -3046,6 +3075,7 @@ function stopChat(id = state.chat.activeId) {
 async function requestReply(session) {
   if (!session || chatIsBusy(session.id)) return;
   const trace = [];
+  let readyToNotify = false;
   const live = { trace, pending: 'Preparing context', thought: '', controller: new AbortController() };
   state.chat.live.set(session.id, live);
   const isActive = () => state.chat.activeId === session.id;
@@ -3057,8 +3087,23 @@ async function requestReply(session) {
   };
   const finish = () => {
     state.chat.live.delete(session.id);
+    if (readyToNotify && !session.removed) {
+      if (isActive()) {
+        session.unread = false;
+      } else {
+        session.unread = true;
+        toast(`Reply ready · ${session.title || 'New chat'}`, 'default', {
+          action: 'Open',
+          onAction: () => openChatSession(session.id),
+        });
+      }
+    }
     touchSession(session);
     if (isActive()) renderChatPanels();
+    else {
+      const list = $('#chat-sessions');
+      if (list) list.innerHTML = sessionListHtml(chatSessions());
+    }
   };
   if (isActive()) renderChatPanels();
 
@@ -3081,6 +3126,7 @@ async function requestReply(session) {
 
   if (intent) {
     session.messages.push({ role: 'assistant', content: intent, trace });
+    readyToNotify = true;
     finish();
     return;
   }
@@ -3097,6 +3143,7 @@ async function requestReply(session) {
     if (!hasAssistant()) {
       const reply = await timed('Composed a reply on device', 'no model key', async () => offlineReply(lastUser?.content || ''));
       session.messages.push({ role: 'assistant', content: reply, trace });
+      readyToNotify = true;
     } else {
       const history = session.messages.slice(-14).map((m) => ({ role: m.role, content: m.content }));
       const replyMsg = { role: 'assistant', content: '', trace };
@@ -3169,6 +3216,7 @@ async function requestReply(session) {
       }
       replyMsg.content = reply;
       replyMsg.trace = trace;
+      readyToNotify = true;
     }
   } catch (error) {
     const stopped = live.controller.signal.aborted || /stopped/i.test(error.message || '');
@@ -3208,6 +3256,7 @@ async function sendChat(raw) {
   if (!text) return;
   const session = activeSession();
   if (chatIsBusy(session.id)) return;
+  session.unread = false;
   session.messages.push({ role: 'user', content: text });
   if (session.messages.filter((m) => m.role === 'user').length === 1) {
     session.title = text.length > 46 ? `${text.slice(0, 44)}…` : text;
@@ -3342,9 +3391,7 @@ function mountAssistant() {
   $('#chat-sessions')?.addEventListener('click', (e) => {
     const open = e.target.closest('[data-chat-open]');
     if (open) {
-      state.chat.activeId = open.dataset.chatOpen;
-      if (window.innerWidth <= 920) state.chat.sidebar = false;
-      render();
+      openChatSession(open.dataset.chatOpen);
       return;
     }
     const del = e.target.closest('[data-chat-del]');

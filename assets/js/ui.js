@@ -195,9 +195,10 @@ export function countUp(el, target, { duration = 620, format = (v) => v.toFixed(
 
 const TOAST_LIMIT = 2;
 
-export function toast(message, tone = 'default') {
+export function toast(message, tone = 'default', options = {}) {
   const stack = $('#toast-stack');
   if (!stack) return;
+  const { action = '', onAction = null } = options || {};
 
   // Rapid actions used to pile messages up until they covered the screen.
   // Reuse a visible toast with the same wording and keep the stack short.
@@ -215,9 +216,34 @@ export function toast(message, tone = 'default') {
   el.dataset.msg = message;
   if (tone === 'up') el.style.borderColor = 'rgba(67,211,158,.4)';
   if (tone === 'down') el.style.borderColor = 'rgba(255,107,126,.4)';
-  el.textContent = message;
+  if (typeof onAction === 'function') {
+    el.classList.add('is-actionable');
+    el.tabIndex = 0;
+    el.setAttribute('role', 'button');
+    const copy = document.createElement('span');
+    copy.className = 'toast-msg';
+    copy.textContent = message;
+    const link = document.createElement('span');
+    link.className = 'toast-action';
+    link.textContent = action || 'Open';
+    el.append(copy, link);
+    const run = () => {
+      clearTimeout(Number(el.dataset.timer));
+      el.remove();
+      onAction();
+    };
+    el.addEventListener('click', run);
+    el.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        run();
+      }
+    });
+  } else {
+    el.textContent = message;
+  }
   stack.appendChild(el);
-  dismiss(el, 2200);
+  dismiss(el, typeof onAction === 'function' ? 6500 : 2200);
 }
 
 function dismiss(el, delay) {

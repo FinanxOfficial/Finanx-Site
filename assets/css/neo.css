@@ -819,7 +819,7 @@ hr.mini-div { margin: var(--space-4) 0; }
 /* Assistant: a calm split view with a real toolbar, readable messages and a
    composer that stays in the layout instead of floating over the transcript. */
 .chat-layout {
-  grid-template-columns: 232px minmax(0, 1fr);
+  grid-template-columns: 272px minmax(0, 1fr);
   gap: 0;
 }
 .chat-list {
@@ -847,10 +847,11 @@ hr.mini-div { margin: var(--space-4) 0; }
 .chat-list-tools { gap: 2px !important; }
 .chat-sessions { gap: 1px !important; }
 .chat-session {
-  grid-template-columns: minmax(0, 1fr) 26px !important;
+  grid-template-columns: 16px minmax(0, 1fr) 26px !important;
+  gap: 6px !important;
   border-radius: var(--radius-sm) !important;
 }
-.chat-session-main { padding: 9px 10px !important; gap: 3px !important; }
+.chat-session-main { padding: 10px 14px !important; gap: 3px !important; }
 .chat-session-title { font-size: 0.78rem !important; }
 .chat-session.is-active {
   background: var(--surface-offset) !important;
@@ -1169,7 +1170,7 @@ hr.div { height: var(--rule-section); background: var(--faint); }
   pointer-events: none;
 }
 @media (min-width: 921px) {
-  .chat-layout { grid-template-columns: 232px minmax(0, 1fr) !important; }
+  .chat-layout { grid-template-columns: 272px minmax(0, 1fr) !important; }
   .chat-layout.is-collapsed { grid-template-columns: 0 minmax(0, 1fr) !important; }
   .chat-list {
     min-width: 0;
@@ -1436,4 +1437,122 @@ hr.div { height: var(--rule-section); background: var(--faint); }
 .method-grid > *:focus-within,
 .news-grid-feed > .news-card:focus-visible {
   background: var(--bg) !important;
+}
+
+/* Home card lists share the same rule weight as every other card grid, with
+   one structural rule between the two columns on wide screens. */
+hr.mini-div { background: var(--divider) !important; }
+@media (min-width: 900px) {
+  .home .cols-2 { position: relative; }
+  .home .cols-2::before {
+    content: '';
+    position: absolute;
+    inset-block: 0;
+    left: 50%;
+    width: 1px;
+    background: var(--divider);
+    pointer-events: none;
+  }
+}
+
+/* Conversation status: generating, unread, then read. */
+.chat-session-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  width: 16px;
+  height: 16px;
+  color: var(--text-faint);
+}
+.chat-session-status svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.chat-session-status.is-generating { color: var(--primary); }
+.chat-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text);
+}
+.chat-status-spinner {
+  width: 11px;
+  height: 11px;
+  border: 1.5px solid var(--primary-line);
+  border-top-color: var(--primary);
+  border-radius: 50%;
+  animation: chat-status-spin 0.8s linear infinite;
+}
+@keyframes chat-status-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .chat-status-spinner { animation: none; opacity: 0.75; }
+}
+
+/* Chat reads downward only. Long code and links wrap instead of widening the
+   transcript or producing a second scrollbar. */
+.chat-view,
+.chat-layout,
+.chat-main,
+.chat-log,
+.chat-msg,
+.chat-bubble,
+.chat-text,
+.chat-thoughts,
+.chat-thoughts .ct-body,
+.chat-thoughts .ct-step { min-width: 0; max-width: 100%; }
+.chat-log { overflow-x: hidden !important; }
+.chat-text,
+.chat-text p,
+.chat-text li,
+.chat-thoughts .ct-detail,
+.chat-thoughts .ct-detail p,
+.chat-thoughts .ct-detail li { overflow-wrap: anywhere; }
+.chat-text .md-code,
+.chat-text pre,
+.chat-thoughts pre,
+.chat-thoughts .ct-detail pre {
+  max-width: 100%;
+  overflow-x: hidden !important;
+  white-space: pre-wrap !important;
+}
+.chat-text .md-code code,
+.chat-text pre code,
+.chat-thoughts pre code,
+.chat-thoughts .ct-detail pre code {
+  white-space: pre-wrap !important;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Live and finished thoughts use the same vertical rhythm. */
+.chat-thoughts .ct-list,
+.chat-thoughts.is-live .ct-list { gap: var(--space-4) !important; }
+
+/* A reply-ready toast is the one notification that takes a click. */
+.toast.is-actionable {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  pointer-events: auto;
+  cursor: pointer;
+}
+.toast.is-actionable:hover { border-color: var(--text) !important; }
+.toast.is-actionable:focus-visible {
+  outline: 1px solid var(--primary);
+  outline-offset: 2px;
+}
+.toast-msg { min-width: 0; }
+.toast-action {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 0.625rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--primary);
 }
