@@ -24,6 +24,7 @@ const IDLE_WAIT = 1400;           // ms to wait when the queue is empty
 const BATCH_SIZE = 200;           // names pulled per discovery batch
 const FORECAST_TIMEOUT = 7000;    // hard ceiling for a single forecast
 const TTL_MS = 3 * 60 * 60 * 1000; // a forecast expires after 3 hours
+const EXPIRY_WINDOW = 15 * 60 * 1000; // refresh shortly before expiry when the queue is free
 const RETRY_BASE = 20000;         // first retry after a failed forecast
 const PARK_AFTER = 3;             // failures before a name is parked for an hour
 const DRIFT_SWEEP = 90_000;       // how often to re-check prices against forecasts
@@ -40,6 +41,8 @@ let version = null;
 let inFlight = 0;
 const queue = [];
 const boosted = new Set();
+const displayOrder = new Map();
+let displayKey = '';
 const results = new Map();
 const lastRun = new Map();
 const failures = new Map();
@@ -123,9 +126,17 @@ function universe() {
 }
 
 function priorityOf(symbol) {
-  if (boosted.has(symbol)) return -1;
+  // The ticker being read beats the current tab, which beats the queue order.
+  if (boosted.has(symbol)) return -2_000_000;
+  const focus = displayOrder.get(symbol);
+  if (focus !== undefined) return -1_000_000 + focus;
   const seen = lastRun.get(symbol);
   return seen ? seen : 0;
+}
+
+function dueForRefresh(symbol, now = Date.now()) {
+  const seen = lastRun.get(symbol);
+  return seen === undefined || now - seen >= TTL_MS - EXPIRY_WINDOW;
 }
 
 function parked(symbol) {
@@ -137,13 +148,18 @@ function parked(symbol) {
 function rebuildQueue() {
   const names = universe();
   const due = [];
+  const now = Date.now();
   for (const sym of names) {
     if (parked(sym)) continue;
-    const seen = lastRun.get(sym);
-    if (seen === undefined || Date.now() - seen > TTL_MS) due.push(sym);
+    if (dueForRefresh(sym, now)) due.push(sym);
   }
-  // Only names that are unforecasted or expired belong in the queue. Fresh
-  // forecasts are left alone until their three hours run out.
+  // A ticker the reader opened stays eligible even when it came from the wider
+  // pool rather than the current index; opening it is an explicit request.
+  for (const sym of boosted) {
+    if (!parked(sym) && !due.includes(sym)) due.push(sym);
+  }
+  // Only names without a forecast, or close enough to expiry that a refresh is
+  // due, belong in the queue. Everything else is left alone.
   const source = due;
   source.sort((a, b) => priorityOf(a) - priorityOf(b));
   queue.length = 0;
@@ -183,8 +199,7 @@ function dueNames() {
   const now = Date.now();
   return universe().filter((sym) => {
     if (parked(sym)) return false;
-    const seen = lastRun.get(sym);
-    return seen === undefined || now - seen > TTL_MS;
+    return dueForRefresh(sym, now);
   });
 }
 
@@ -233,12 +248,14 @@ async function runOne(symbol) {
   inFlight++;
   const startedEpoch = epoch;
   const price = priceFn(symbol);
+  const seen = lastRun.get(symbol);
+  const nearExpiry = Number.isFinite(seen) && Date.now() - seen >= TTL_MS - EXPIRY_WINDOW;
   try {
     const result = await analyzeSymbol(
       symbol,
       fundamentalsFn()[symbol] || null,
       adaptive.get(symbol) || null,
-      { price, timeout: FORECAST_TIMEOUT, fresh: forced.has(symbol) },
+      { price, timeout: FORECAST_TIMEOUT, fresh: forced.has(symbol) || nearExpiry },
     );
     forced.delete(symbol);
     // A hard restart throws away anything that was already in flight.
@@ -276,6 +293,9 @@ async function runOne(symbol) {
     lastRun.set(symbol, Date.now());
     attempted.add(symbol);
   } finally {
+    // A boost is a one-shot jump for the ticker the reader just opened; it
+    // should not outrank every later tab for the rest of the session.
+    boosted.delete(symbol);
     inFlight--;
   }
 }
@@ -377,6 +397,24 @@ export const engine = {
   },
 
   /**
+   * Prioritise what the current tab is showing. Replaces the previous display
+   * focus so browsing never permanently poisons the queue, and only reorders
+   * when the visible set actually changes.
+   */
+  focus(symbols = []) {
+    const next = [...new Set((symbols || []).filter((sym) => typeof sym === 'string' && sym))]
+      .slice(0, 80);
+    // Detect set changes without letting a reorder churn the queue, but keep
+    // the reader's visual order when assigning priority.
+    const key = [...next].sort().join('|');
+    if (key === displayKey) return;
+    displayKey = key;
+    displayOrder.clear();
+    next.forEach((sym, index) => displayOrder.set(sym, index));
+    if (running) rebuildQueue();
+  },
+
+  /**
    * Hard stop: drop the current batch on the floor, clear every cooldown and
    * start discovery again from scratch. Cached forecasts are kept.
    */
@@ -436,8 +474,9 @@ export const engine = {
     let n = 0;
     for (const row of rows || []) {
       if (!row || !row.result || !Number.isFinite(row.savedAt)) continue;
-      if (Date.now() - row.savedAt > TTL_MS) continue;
       if (results.has(row.symbol)) continue;
+      // Expired rows still restore as a fallback: the board fills instantly and
+      // the scheduler replaces them as soon as the engine reaches that ticker.
       results.set(row.symbol, row.result);
       lastRun.set(row.symbol, row.savedAt);
       n++;

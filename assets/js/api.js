@@ -3,7 +3,7 @@
  * Static JSON snapshots (built by the yfinance pipeline) in, typed arrays out.
  */
 
-import { readForecast, writeForecast, isReusable, TTL_MS, DRIFT_LIMIT } from './cache.js';
+import { readForecast, writeForecast, isReusable, expiresAtOf, TTL_MS, DRIFT_LIMIT } from './cache.js';
 
 const DATA = 'data/';
 const historyCache = new Map();
@@ -12,10 +12,12 @@ const inflight = new Map();
 let version = '0';
 export const FORECAST_TIMEOUT = 7000;
 export const LOAD_TIMEOUT = 12000;
+const NEAR_EXPIRY_MS = 15 * 60 * 1000;
 
 /** Every network read has a ceiling, so a stalled request can never wedge a page. */
 export async function fetchJSON(path, { bust = false, timeout = LOAD_TIMEOUT } = {}) {
-  const url = `${path}${bust ? `${path.includes('?') ? '&' : '?'}v=${version}` : ''}`;
+  const stamp = `${version}-${Date.now()}`;
+  const url = `${path}${bust ? `${path.includes('?') ? '&' : '?'}v=${stamp}` : ''}`;
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeout) : null;
   try {
@@ -137,13 +139,23 @@ function compute(bars, fundamentals, prior) {
  */
 export async function analyzeSymbol(symbol, fundamentals, prior = null, options = {}) {
   const { price = null, fresh = false, timeout = FORECAST_TIMEOUT } = options;
-  if (!fresh && analysisCache.has(symbol)) return analysisCache.get(symbol);
+  const cached = analysisCache.get(symbol);
+  // Only a live, valid forecast short-circuits the worker. An expired cached
+  // result stays available to the UI while a replacement is computed.
+  if (!fresh && cached && isReusable(cached, price)) return cached.result;
 
   if (!fresh) {
     const entry = await readForecast(symbol).catch(() => null);
-    if (entry && isReusable(entry, price)) {
-      analysisCache.set(symbol, entry.result);
-      return entry.result;
+    if (entry) {
+      if (isReusable(entry, price)) {
+        analysisCache.set(symbol, entry);
+        // Soon-to-expire rows are recomputed now while the cached result stays
+        // on screen, so no ticker ever waits for its next scheduled pass.
+        if (expiresAtOf(entry) - Date.now() > NEAR_EXPIRY_MS) return entry.result;
+      } else if (!cached) {
+        // Keep an expired forecast on screen until the fresh one lands.
+        analysisCache.set(symbol, entry);
+      }
     }
   }
 
@@ -153,7 +165,14 @@ export async function analyzeSymbol(symbol, fundamentals, prior = null, options 
     const bars = await withTimeout(loadHistory(symbol), timeout, 'history timeout');
     const result = await withTimeout(compute(bars, fundamentals, prior), timeout);
     if (result) {
-      analysisCache.set(symbol, result);
+      const savedAt = Date.now();
+      analysisCache.set(symbol, {
+        symbol,
+        result,
+        savedAt,
+        expiresAt: savedAt + TTL_MS,
+        price: Number.isFinite(price) ? price : null,
+      });
       writeForecast(symbol, result, price).catch(() => {});
     }
     return result;
@@ -178,18 +197,19 @@ export async function hydrateAnalyses(limit = 400) {
     rows = await listForecasts();
   } catch { return 0; }
   const usable = rows
-    .filter((row) => row && row.result && isReusable(row, null))
+    .filter((row) => row && row.result && Number.isFinite(row.savedAt))
     .sort((a, b) => b.savedAt - a.savedAt)
     .slice(0, limit);
   for (const row of usable) {
-    if (!analysisCache.has(row.symbol)) analysisCache.set(row.symbol, row.result);
+    if (!analysisCache.has(row.symbol)) analysisCache.set(row.symbol, row);
   }
   hydrated = usable;
   return usable.length;
 }
 
 export function cachedAnalysis(symbol) {
-  return analysisCache.get(symbol) || null;
+  const entry = analysisCache.get(symbol);
+  return entry ? entry.result : null;
 }
 
 export function getHistory(symbol) {

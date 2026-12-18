@@ -5,7 +5,7 @@ import {
 } from './ui.js';
 import {
   loadIndex, loadFundamentals, loadStatus, loadHistory, analyzeSymbol, cachedAnalysis,
-  getHistory, scanUniverse, resetCaches, resetHistoryCache, hydrateAnalyses, hydratedRows, loadNews,
+  getHistory, scanUniverse, resetHistoryCache, hydrateAnalyses, hydratedRows, loadNews,
 } from './api.js';
 import { createChart, sparkline, gaugeSvg, refreshPalette } from './charts.js';
 import { patch } from './patch.js';
@@ -104,6 +104,7 @@ const state = {
   watch: new Set(store.get('finanx.watchlist', ['AAPL', 'NVDA', 'MSFT', 'JPM'])),
   route: { name: 'markets', param: null },
   range: '6M',
+  cards: 'standard',
   fcSymbol: null,
   lastNav: 'markets',
   timers: [],
@@ -125,6 +126,7 @@ const state = {
 
 async function boot() {
   try {
+    state.cards = readCardStyle();
     refreshPalette();
     const [index, fundamentals] = await Promise.all([loadIndex(), loadFundamentals()]);
     state.index = index;
@@ -137,9 +139,11 @@ async function boot() {
     // forecast the last visit finished before the engine starts working.
     try { navigator.storage?.persist?.(); } catch { /* unsupported */ }
     await hydrateAnalyses().catch(() => 0);
-    startEngine();
+    // Restore and paint before the scanner starts, so the queue sees real
+    // expiry times and the visible tab can claim its place at the front.
     engine.restore(hydratedRows());
     render();
+    startEngine();
     updateLiveMeta();
     // Warm the board from the on-device forecast store while the network
     // wakes up, so a returning visitor sees last session's analysis at once.
@@ -424,9 +428,25 @@ function startPolling() {
   }, 30000);
 }
 
-function startScanReset() {
-  engine.invalidate(String(Date.now()));
-  updateScanUI();
+/**
+ * Refresh the published quotes without touching forecast storage or the
+ * in-memory analysis board. Expired and current forecasts stay usable while
+ * the scheduler decides what genuinely needs re-indexing.
+ */
+async function refreshQuotes() {
+  const [fresh, status] = await Promise.all([
+    loadIndex({ bust: true }).then((index) => mergePool(index)),
+    loadStatus().catch(() => null),
+  ]);
+  if (!fresh) throw new Error('no snapshot');
+  const changed = !state.index || fresh.generatedAt !== state.index.generatedAt;
+  state.index = fresh;
+  if (status) state.pipeline = status;
+  resetHistoryCache();
+  softRender();
+  updateLiveMeta();
+  prioritiseDisplayed();
+  return changed;
 }
 
 /* ------------------------------------------------------------------ */
@@ -498,8 +518,16 @@ function softRender() {
   if (!state.index) return;
   const main = $('#main');
   if (!main || state.route.name === 'settings' || state.route.name === 'assistant') return;
+  // The stock view owns canvas charts; patching its markup would remove them.
+  if (state.route.name === 'stock') {
+    const y = window.scrollY;
+    render();
+    window.scrollTo({ top: y, behavior: 'instant' in window ? 'instant' : 'auto' });
+    return;
+  }
   patch(main, viewFor(state.route.name)());
   bindStars();
+  prioritiseDisplayed();
   updateScanUI();
 }
 
@@ -716,6 +744,32 @@ function stockCardHtml(s, { reason = '' } = {}) {
   const move = a ? tiltedMove(a, newsTone(s.symbol, s.name)) : null;
   const target = move !== null && Number.isFinite(s.price) ? s.price * (1 + move) : null;
   const acc = accuracyOf(a);
+  const price = `<span class="num sc-price">$${fmtPrice(s.price)}</span>${deltaEl(s.changePct)}`;
+
+  if (currentCardStyle() === 'compact') {
+    const forecast = a && target !== null
+      ? `<span class="sc-c-forecast">30 day <b class="num ${pctClass(move)}">$${fmtPrice(target)}</b> <span class="${pctClass(move)}">${fmtPct(move * 100, 1)}</span></span>`
+      : '<span class="skel skel-line sc-c-skel" aria-hidden="true"></span>';
+    const confidence = a && Number.isFinite(a.confidence)
+      ? `<span class="sc-c-conf">Confidence <b class="num">${Math.round(a.confidence)}%</b></span>`
+      : '<span class="skel skel-line sc-c-skel is-short" aria-hidden="true"></span>';
+    return `<article class="stock-card is-compact" data-card="${esc(s.symbol)}" aria-busy="${a ? 'false' : 'true'}">
+      <a class="sc-main sc-compact" href="#/stock/${esc(s.symbol)}">
+        <div class="sc-c-left">
+          <span class="sc-sym">${esc(s.symbol)}</span>
+          <span class="sc-name">${esc(s.name)}</span>
+          ${forecast}
+        </div>
+        <div class="sc-c-mid">${predictionChart(s, a)}</div>
+        <div class="sc-c-right">
+          ${price}
+          ${confidence}
+        </div>
+      </a>
+      ${holdButton(s.symbol)}
+    </article>`;
+  }
+
   const stats = a
     ? [
       target !== null ? `<span>30 day <b class="num ${pctClass(move)}">$${fmtPrice(target)} (${fmtPct(move * 100, 1)})</b></span>` : '',
@@ -723,18 +777,15 @@ function stockCardHtml(s, { reason = '' } = {}) {
       acc !== null ? `<span>Accuracy <b class="num">${acc}%</b></span>` : '',
       `<span><b class="sig" data-signal="${esc(a.signal)}">${signalWord(a)}</b></span>`,
     ].filter(Boolean).join('')
-    : '<span>Scoring the forecast…</span>';
-  return `<article class="stock-card" data-card="${esc(s.symbol)}">
+    : '<span class="skel skel-line sc-foot-skel" aria-hidden="true"></span>';
+  return `<article class="stock-card" data-card="${esc(s.symbol)}" aria-busy="${a ? 'false' : 'true'}">
     <a class="sc-main" href="#/stock/${esc(s.symbol)}">
       <div class="sc-top">
         <div class="sc-id">
           <span class="sc-sym">${esc(s.symbol)}</span>
           <span class="sc-name">${esc(s.name)}</span>
         </div>
-        <div class="sc-px">
-          <span class="num sc-price">$${fmtPrice(s.price)}</span>
-          ${deltaEl(s.changePct)}
-        </div>
+        <div class="sc-px">${price}</div>
       </div>
       ${predictionChart(s, a)}
       <div class="sc-foot">${stats}${reason ? `<span class="sc-sector">${esc(reason)}</span>` : ''}</div>
@@ -854,6 +905,13 @@ function suggestionsHtml() {
       <p class="sg-text">${esc(x.text)}</p>
     </li>`;
   }).join('')}</ul>`;
+}
+
+/** Compact, plain-text view of today's suggested actions for the assistant. */
+function suggestionsContext() {
+  const list = currentSuggestions();
+  if (!list.length) return 'Suggested actions: none meet the app threshold right now.';
+  return `Suggested actions: ${list.map((x) => `${x.action.toUpperCase()} $${x.symbol} (${x.label}) — ${x.text}`).join(' | ')}`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1060,6 +1118,23 @@ function viewMarkets() {
   </div>`;
 }
 
+/**
+ * Tell the scanner what the current tab is actually showing, so the cards in
+ * front of the reader fill before the rest of the universe.
+ */
+function prioritiseDisplayed() {
+  if (!state.index) return;
+  const symbols = new Set();
+  $$('#main [data-card]').forEach((el) => {
+    if (el.dataset.card) symbols.add(el.dataset.card);
+  });
+  $$('#main a[href^="#/stock/"]').forEach((a) => {
+    const symbol = a.getAttribute('href').split('/').pop();
+    if (symbol) symbols.add(decodeURIComponent(symbol));
+  });
+  engine.focus([...symbols]);
+}
+
 function refreshMarketLists() {
   const body = $('#suggest-body');
   if (body) patch(body, suggestionsHtml());
@@ -1068,6 +1143,7 @@ function refreshMarketLists() {
     const el = document.getElementById(wrap);
     if (el) patch(el, listBlock(id, 3, title, kind, empty), { reorder: allowReorder(wrap, 20000) });
   });
+  prioritiseDisplayed();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1158,6 +1234,7 @@ function refreshWatchlist() {
   const h = $('#holdings');
   if (h) patch(h, holdingsHtml());
   bindStars();
+  prioritiseDisplayed();
 }
 
 function mountWatchlist() {
@@ -1302,7 +1379,7 @@ function viewStock() {
         <div class="view-actions">
           <button class="btn btn-sm" id="ma-toggle" aria-pressed="true">Moving averages</button>
           <div class="segmented" role="group" aria-label="Chart range">
-            ${['1M', '3M', '6M', '1Y', '2Y'].map((r) => `<button data-range="${r}" aria-pressed="${state.range === r}">${r}</button>`).join('')}
+            ${['1M', '3M', '6M', '1Y', '2Y', 'Max'].map((r) => `<button data-range="${r}" aria-pressed="${state.range === r}">${r}</button>`).join('')}
           </div>
         </div>
       </div>
@@ -1542,6 +1619,15 @@ function viewSettings() {
         <div class="segmented" role="group" aria-label="Colour theme">
           <button type="button" data-theme-set="dark" aria-pressed="${theme === 'dark'}">Dark</button>
           <button type="button" data-theme-set="light" aria-pressed="${theme === 'light'}">Light</button>
+        </div>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h3>Stock cards</h3></div>
+      <div class="panel-body">
+        <div class="segmented" role="group" aria-label="Stock card layout">
+          <button type="button" data-card-set="standard" aria-pressed="${currentCardStyle() === 'standard'}">Standard</button>
+          <button type="button" data-card-set="compact" aria-pressed="${currentCardStyle() === 'compact'}">Compact</button>
         </div>
       </div>
     </section>`)}
@@ -1803,7 +1889,7 @@ function cachedRows() {
       savedAt: Number.isFinite(entry.savedAt) ? entry.savedAt : 0,
       size,
       price: entry.price,
-      expiresIn: (entry.savedAt || 0) + TTL_MS - Date.now(),
+      expiresIn: (Number.isFinite(entry.expiresAt) ? entry.expiresAt : (entry.savedAt || 0) + TTL_MS) - Date.now(),
     };
   });
   const q = state.settings.q.trim().toLowerCase();
@@ -1848,7 +1934,7 @@ function renderCacheTable(opts = {}) {
         <span class="flat" style="display:block;font-size:0.6875rem">${esc(clockOf(r.savedAt))}</span>
       </time></td>
       <td class="mono col-size">${fmtBytes(r.size)}</td>
-      <td>${r.expiresIn > 0 ? `in ${fmtSpan(r.expiresIn)}` : '<span class="flat">expired</span>'}</td>
+      <td>${r.expiresIn > 0 ? `in ${fmtSpan(r.expiresIn)}` : '<span class="flat">cached fallback</span>'}</td>
       ${preview ? '' : `<td class="col-price">${Number.isFinite(r.price) ? `$${fmtPrice(r.price)}` : '<span class="flat">—</span>'}</td>`}
     </tr>`).join('') || `<tr><td colspan="${preview ? 4 : 5}"><div class="table-empty">No forecasts cached on this device yet. They appear as the engine works through the universe.</div></td></tr>`);
 
@@ -1876,6 +1962,15 @@ function mountSettings() {
       const next = btn.dataset.themeSet;
       if (next === currentTheme()) return;
       applyTheme(next);
+    });
+  });
+
+  $$('[data-card-set]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.cardSet;
+      if (next === currentCardStyle()) return;
+      applyCardStyle(next);
+      toast(next === 'compact' ? 'Compact stock cards' : 'Standard stock cards');
     });
   });
 
@@ -2081,7 +2176,7 @@ function seriesSma(values, period) {
   return out;
 }
 
-const RANGE_DAYS = { '1M': 21, '3M': 63, '6M': 126, '1Y': 252, '2Y': 99999 };
+const RANGE_DAYS = { '1M': 21, '3M': 63, '6M': 126, '1Y': 252, '2Y': 504, Max: 99999 };
 
 async function mountPriceChart(containerId, symbol, { withForecast = false, showMA = true } = {}) {
   const el = document.getElementById(containerId);
@@ -2225,6 +2320,7 @@ function mountView() {
     mountSettings();
   }
 
+  prioritiseDisplayed();
 }
 
 function mountStockView(symbol) {
@@ -2940,8 +3036,10 @@ function chatSystemPrompt(cachedRows = []) {
       : 'You cannot change app settings; if asked, tell the user to use Settings.',
     '',
   ];
-  if (share.market) lines.push('Market context:', briefingContext());
-  else lines.push('The user has not shared the market snapshot with you.');
+  if (share.market) {
+    lines.push('Market context:', briefingContext());
+    lines.push(suggestionsContext());
+  } else lines.push('The user has not shared the market snapshot with you.');
   if (share.forecasts) {
     lines.push(cachedRows.length
       ? `Cached forecasts on this device: ${cachedRows.length}. Newest: ${cachedRows.slice(0, 6).map((row) => `${row.symbol} ${Number.isFinite(row.price) ? `at $${fmtPrice(row.price)}` : ''}`.trim()).join(', ')}.`
@@ -2984,13 +3082,31 @@ function offlineReply(text) {
   ].join('\n');
 }
 
-function applyLocalIntent(text) {
+async function applyLocalIntent(text) {
   if (!prefs.actions) return null;
   const clean = (text || '').trim();
   /* Only short, direct commands are treated as app actions; long questions
      are always answered by the model. */
   if (!clean || clean.length > 90 || clean.split(/\s+/).length > 14) return null;
   const lower = clean.toLowerCase();
+
+  if (/\b(refresh|update|reload)\b/.test(lower) && /\b(quotes?|prices?|market data|snapshot|data)\b/.test(lower)) {
+    try {
+      const changed = await refreshQuotes();
+      return changed
+        ? 'Quotes refreshed from the latest snapshot. Cached forecasts were left intact while the scanner updates what needs it.'
+        : 'The quotes are already current. Cached forecasts were left intact.';
+    } catch {
+      return 'I could not refresh the quotes. Check the connection and try again; the saved forecasts are still available.';
+    }
+  }
+
+  if (/^(?:show|list|fetch|get|give me|what are)?\s*(?:me\s+)?(?:my\s+|the\s+)?(?:suggested actions?|suggestions?|recommendations?)\??$/i.test(clean)) {
+    const list = currentSuggestions();
+    if (!list.length) return 'No suggested actions meet the app threshold right now.';
+    return [`Here are the current suggested actions:`, '', ...list.map((x) => `- **$${x.symbol}** · ${x.label} — ${x.text}`), '', 'These come from the live rankings and your recorded positions.'].join('\n');
+  }
+
   const themeMatch = lower.match(/\b(light|dark)\b/);
   if (themeMatch && /(mode|theme|appearance)/.test(lower)) {
     const next = themeMatch[1];
@@ -3631,6 +3747,24 @@ function registerServiceWorker() {
 /* ------------------------------------------------------------------ */
 
 const THEME_META = { dark: '#0A0B0D', light: '#F5F6F8' };
+const CARD_STYLE_KEY = 'finanx.cards';
+
+function readCardStyle() {
+  try {
+    return localStorage.getItem(CARD_STYLE_KEY) === 'compact' ? 'compact' : 'standard';
+  } catch { return 'standard'; }
+}
+
+function currentCardStyle() {
+  return state.cards === 'compact' ? 'compact' : 'standard';
+}
+
+function applyCardStyle(style) {
+  const next = style === 'compact' ? 'compact' : 'standard';
+  state.cards = next;
+  try { localStorage.setItem(CARD_STYLE_KEY, next); } catch { /* private mode */ }
+  render();
+}
 
 function currentTheme() {
   return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
@@ -3668,17 +3802,8 @@ function bindChrome() {
     const btn = e.currentTarget;
     btn.classList.add('is-spinning');
     try {
-      const fresh = mergePool(await loadIndex({ bust: true }));
-      if (fresh.generatedAt !== state.index.generatedAt) {
-        state.index = fresh;
-        resetCaches();
-        softRender();
-        startScanReset();
-        toast('Market data refreshed');
-      } else {
-        toast('Already on the latest snapshot');
-      }
-      updateLiveMeta();
+      const changed = await refreshQuotes();
+      toast(changed ? 'Market data refreshed' : 'Quotes are already current');
     } catch {
       toast('Refresh failed — offline?', 'down');
     } finally {

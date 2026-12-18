@@ -88,14 +88,28 @@ async function withStore(mode, run) {
 function record(symbol, result, price) {
   let bytes = 0;
   try { bytes = JSON.stringify(result).length; } catch { bytes = 0; }
+  const savedAt = Date.now();
   return {
     symbol,
     result,
     bytes,
     price: Number.isFinite(price) ? price : (Number.isFinite(result?.lastPrice) ? result.lastPrice : null),
-    savedAt: Date.now(),
-    forDate: new Date().toISOString().slice(0, 10),
+    savedAt,
+    expiresAt: savedAt + TTL_MS,
+    forDate: new Date(savedAt).toISOString().slice(0, 10),
   };
+}
+
+/** Each forecast carries its own expiry; older rows fall back to save time + TTL. */
+export function expiresAtOf(entry) {
+  if (!entry) return 0;
+  if (Number.isFinite(entry.expiresAt)) return entry.expiresAt;
+  return Number.isFinite(entry.savedAt) ? entry.savedAt + TTL_MS : 0;
+}
+
+/** Fresh means still inside its own validity window, not merely present. */
+export function isFresh(entry) {
+  return Boolean(entry && entry.result && Number.isFinite(entry.savedAt) && Date.now() < expiresAtOf(entry));
 }
 
 /**
@@ -103,8 +117,7 @@ function record(symbol, result, price) {
  * price has not drifted away from the price it was built on.
  */
 export function isReusable(entry, currentPrice) {
-  if (!entry || !entry.result) return false;
-  if (!Number.isFinite(entry.savedAt) || Date.now() - entry.savedAt > TTL_MS) return false;
+  if (!isFresh(entry)) return false;
   if (Number.isFinite(currentPrice) && Number.isFinite(entry.price) && entry.price > 0) {
     if (Math.abs(currentPrice / entry.price - 1) > DRIFT_LIMIT) return false;
   }
@@ -139,10 +152,12 @@ export async function listForecasts() {
 
 export async function pruneForecasts() {
   const rows = await listForecasts();
-  const dead = rows.filter((row) => !Number.isFinite(row.savedAt) || Date.now() - row.savedAt > TTL_MS);
+  // Expired forecasts are retained as a fallback until a replacement is
+  // indexed. Only broken rows are removed.
+  const dead = rows.filter((row) => !row || !row.result || !Number.isFinite(row.savedAt));
   if (!dead.length) return 0;
   if (memoryOnly) {
-    dead.forEach((row) => memory.delete(row.symbol));
+    dead.forEach((row) => { if (row?.symbol) memory.delete(row.symbol); });
     return dead.length;
   }
   await withStore('readwrite', (store) => {
