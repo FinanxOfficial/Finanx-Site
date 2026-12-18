@@ -817,7 +817,7 @@ function viewList() {
   return `<div class="view">
     <a class="back-link" href="#/markets">← Back</a>
     <h1>${esc(def.title)}</h1>
-    <div id="list-body">${cardListHtml(rows, 'Nothing to show yet.', def.reason)}</div>
+    <div id="list-body">${cardGridHtml(rows, 'Nothing to show yet.', def.reason)}</div>
   </div>`;
 }
 
@@ -1287,8 +1287,9 @@ function viewStock() {
       <div class="stock-price">
         <p class="px">$${fmtPrice(s.price)}</p>
         <p class="sub">${deltaEl(s.changePct)} <span>${fmtSigned(s.change)} today</span></p>
-        <div style="margin-top:var(--space-3);display:flex;gap:var(--space-2);justify-content:inherit">
+        <div style="margin-top:var(--space-3);display:flex;gap:var(--space-2);justify-content:inherit;flex-wrap:wrap">
           ${starButton(symbol)}
+          <button class="btn btn-sm" type="button" data-trade="${esc(symbol)}">Record trade</button>
           <a class="btn btn-sm" href="https://finance.yahoo.com/quote/${encodeURIComponent(symbol)}" target="_blank" rel="noopener noreferrer">Yahoo ↗</a>
         </div>
       </div>
@@ -2794,9 +2795,14 @@ function chatLogHtml(session) {
   ];
   if (!session || !session.messages.length) {
     return `<div class="chat-empty">
+      <p class="chat-kicker">Finanx assistant</p>
       <h3>Ask about the market</h3>
       <p>Ask about forecasts, a sector or a specific ticker. Answers use only the data you have chosen to share.</p>
-      <div class="chat-suggest">${starters.map((t) => `<button class="chip-btn" type="button" data-chat-suggest="${esc(t)}">${esc(t)}</button>`).join('')}</div>
+      <div class="chat-starters">${starters.map((t, i) => `<button class="chat-starter" type="button" data-chat-suggest="${esc(t)}">
+        <span class="cs-index">${String(i + 1).padStart(2, '0')}</span>
+        <span class="cs-text">${esc(t)}</span>
+        <span class="cs-arrow" aria-hidden="true">→</span>
+      </button>`).join('')}</div>
     </div>`;
   }
   return session.messages.map(chatMessageHtml).join('') + (state.chat.busy ? `<div class="chat-msg is-ai"><div class="chat-avatar" aria-hidden="true">F</div><div class="chat-bubble"><div id="chat-live">${liveThoughtsHtml()}</div></div></div>` : '');
@@ -2841,16 +2847,22 @@ function viewAssistant() {
           <button class="chat-toggle" id="chat-side-toggle" type="button" aria-label="Show conversations" aria-expanded="false" title="Conversations">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
           </button>
-          <h2 id="chat-title">${esc(session?.title || 'New chat')}</h2>
+          <div class="chat-head-copy">
+            <span class="chat-kicker">Assistant</span>
+            <h2 id="chat-title">${esc(session?.title || 'New chat')}</h2>
+          </div>
         </div>
         <div class="chat-log" id="chat-log" aria-live="polite">${chatLogHtml(session)}</div>
-        <form class="chat-form" id="chat-form">
-          <label class="sr-only" for="chat-input">Message</label>
-          <textarea class="chat-input" id="chat-input" rows="1" placeholder="Message Assistant…" ${state.chat.busy ? 'disabled' : ''}></textarea>
-          <button class="chat-send" type="submit" id="chat-send" aria-label="Send message" ${state.chat.busy ? 'disabled' : ''}>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5.5 11.5L12 5l6.5 6.5"/></svg>
-          </button>
-        </form>
+        <div class="chat-composer">
+          <form class="chat-form" id="chat-form">
+            <label class="sr-only" for="chat-input">Message</label>
+            <textarea class="chat-input" id="chat-input" rows="1" placeholder="Ask about a ticker, sector or forecast…" ${state.chat.busy ? 'disabled' : ''}></textarea>
+            <button class="chat-send" type="submit" id="chat-send" aria-label="Send message" ${state.chat.busy ? 'disabled' : ''}>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5.5 11.5L12 5l6.5 6.5"/></svg>
+            </button>
+          </form>
+          <p class="chat-composer-note">Enter to send · Shift + Enter for a new line</p>
+        </div>
       </section>
     </div>
   </div>`;
@@ -3172,14 +3184,25 @@ function sizeChat() {
 
 function mountAssistant() {
   if (!state.chat.activeId) activeSession();
-  if (state.chat.sidebar === null) {
+  if (window.innerWidth <= 920) {
+    state.chat.sidebar = false;
+  } else if (state.chat.sidebar === null) {
     let saved = null;
     try { saved = localStorage.getItem('finanx.chat.sidebar'); } catch { /* storage blocked */ }
-    state.chat.sidebar = saved === null ? window.innerWidth > 920 : saved === '1';
+    state.chat.sidebar = saved === null ? true : saved === '1';
   }
   syncChatSidebar();
   sizeChat();
   renderChatPanels();
+
+  if (!state.chat.sidebarOutside) {
+    state.chat.sidebarOutside = true;
+    document.addEventListener('click', (e) => {
+      if (window.innerWidth > 920 || !state.chat.sidebar) return;
+      if (e.target.closest('.chat-list') || e.target.closest('#chat-side-toggle')) return;
+      setChatSidebar(false);
+    });
+  }
 
   $('#chat-side-toggle')?.addEventListener('click', () => setChatSidebar(true));
   $('#chat-side-close')?.addEventListener('click', () => setChatSidebar(false));
