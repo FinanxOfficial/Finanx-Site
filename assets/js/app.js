@@ -69,10 +69,11 @@ function briefingAllowed() {
 }
 
 function maxTokensFor() {
-  return prefs.style === 'detailed' ? 2200 : prefs.style === 'concise' ? 700 : 1200;
+  /* A ceiling is only a transport guard, not an instruction to write briefly. */
+  return 8000;
 }
 
-async function askZai({ messages, timeout = 45000, thinking = 'auto', onDelta = null, onThought = null, onReset = null }) {
+async function askZai({ messages, timeout = 45000, thinking = 'auto', onDelta = null, onThought = null, onReset = null, signal = null }) {
   const keys = activeKeys();
   if (!keys.length) throw new Error('no key');
   const base = { provider: prefs.provider, endpoint: activeEndpoint(), model: activeModel(), messages, timeout, maxTokens: maxTokensFor() };
@@ -82,8 +83,8 @@ async function askZai({ messages, timeout = 45000, thinking = 'auto', onDelta = 
     const key = keys[(start + i) % keys.length];
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        if (typeof onDelta === 'function') return await streamZai({ ...base, key, onDelta, onThought, thinking });
-        return await callZai({ ...base, key, thinking });
+        if (typeof onDelta === 'function') return await streamZai({ ...base, key, onDelta, onThought, thinking, signal });
+        return await callZai({ ...base, key, thinking, signal });
       } catch (error) {
         lastError = error;
         const retryable = /429|overloaded|1305|rate limit|fetch|network|cors/i.test(error.message || '');
@@ -113,7 +114,7 @@ const state = {
   briefRetryAt: 0,
   news: null,
   discoveredMax: 0,
-  chat: { sessions: [], activeId: null, busy: false, editing: null, sidebar: null },
+  chat: { sessions: [], activeId: null, live: new Map(), editing: null, sidebar: null },
   charts: [],
   loadToken: 0,
 };
@@ -832,7 +833,7 @@ function currentSuggestions() {
     analysisOf: analysis,
     newsItems: newsItems(),
     watch: [...state.watch],
-    limit: 6,
+    limit: 3,
   });
 }
 
@@ -2726,6 +2727,7 @@ function activeSession({ create = true } = {}) {
 }
 
 function touchSession(session) {
+  if (session.removed) return;
   session.updatedAt = Date.now();
   const sessions = chatSessions();
   const idx = sessions.findIndex((s) => s.id === session.id);
@@ -2737,6 +2739,24 @@ function touchSession(session) {
 function fmtTraceMs(ms) {
   if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
   return `${Math.max(1, Math.round(ms))}ms`;
+}
+
+function chatIsBusy(id = state.chat.activeId) {
+  return Boolean(id && state.chat.live.has(id));
+}
+
+function chatLive(id = state.chat.activeId) {
+  return state.chat.live.get(id) || null;
+}
+
+function traceStepHtml(step, { live = false } = {}) {
+  const label = `<span class="ct-label">${esc(step.label)}${live ? '…' : ''}</span>`;
+  const time = Number.isFinite(Number(step.ms)) && !live ? `<span class="ct-ms">${fmtTraceMs(Number(step.ms))}</span>` : '';
+  if (!step.detail) return `<div class="ct-row">${label}${time}</div>`;
+  return `<details class="ct-step" open>
+    <summary>${label}${time}<span class="ct-caret" aria-hidden="true"></span></summary>
+    <div class="ct-detail">${renderMarkdown(step.detail, knownTicker)}</div>
+  </details>`;
 }
 
 function chatTraceHtml(msg) {
@@ -2752,18 +2772,18 @@ function chatTraceHtml(msg) {
     </summary>
     <div class="ct-body">
       <ol class="ct-list">
-        ${steps.map((step) => `<li><span class="ct-label">${esc(step.label)}</span>${step.detail ? `<span class="ct-detail">${esc(step.detail)}</span>` : ''}<span class="ct-ms">${fmtTraceMs(Number(step.ms) || 0)}</span></li>`).join('')}
+        ${steps.map((step) => `<li>${traceStepHtml(step)}</li>`).join('')}
       </ol>
     </div>
   </details>`;
 }
 
-function liveThoughtsHtml() {
-  const live = state.chat.live;
+function liveThoughtsHtml(sessionId = state.chat.activeId) {
+  const live = chatLive(sessionId);
   const done = live ? live.trace : [];
-  const steps = done.map((step) => `<li><span class="ct-label">${esc(step.label)}</span>${step.detail ? `<span class="ct-detail">${esc(step.detail)}</span>` : ''}<span class="ct-ms">${fmtTraceMs(Number(step.ms) || 0)}</span></li>`).join('');
+  const steps = done.map((step) => `<li>${traceStepHtml(step)}</li>`).join('');
   const pending = live && live.pending
-    ? `<li class="is-live"><span class="ct-label">${esc(live.pending)}…</span>${live.thought ? `<span class="ct-detail">${esc(live.thought.replace(/\s+/g, ' ').trim())}</span>` : ''}</li>`
+    ? `<li class="is-live">${traceStepHtml({ label: live.pending, detail: live.thought || '' }, { live: true })}</li>`
     : '';
   return `<div class="chat-thoughts is-live"><ol class="ct-list">${steps}${pending}</ol>${live && live.pending ? '' : '<span class="chat-typing"><i></i><i></i><i></i></span>'}</div>`;
 }
@@ -2812,7 +2832,7 @@ function chatLogHtml(session) {
       </button>`).join('')}</div>
     </div>`;
   }
-  return session.messages.map(chatMessageHtml).join('') + (state.chat.busy ? `<div class="chat-msg is-ai"><div class="chat-avatar" aria-hidden="true">F</div><div class="chat-bubble"><div id="chat-live">${liveThoughtsHtml()}</div></div></div>` : '');
+  return session.messages.map(chatMessageHtml).join('') + (chatIsBusy(session.id) ? `<div class="chat-msg is-ai"><div class="chat-avatar" aria-hidden="true">F</div><div class="chat-bubble"><div id="chat-live">${liveThoughtsHtml(session.id)}</div></div></div>` : '');
 }
 
 function sessionListHtml(sessions) {
@@ -2827,9 +2847,13 @@ function sessionListHtml(sessions) {
     </div>`).join('') || '<p class="chat-sessions-empty">No conversations yet.</p>';
 }
 
+const SEND_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5.5 11.5L12 5l6.5 6.5"/></svg>';
+const STOP_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>';
+
 function viewAssistant() {
   const session = activeSession();
   const sessions = chatSessions();
+  const busy = chatIsBusy(session?.id);
   return `
   <div class="view chat-view">
     <div class="chat-layout${state.chat.sidebar === false ? ' is-collapsed' : ''}" id="chat-layout">
@@ -2863,9 +2887,9 @@ function viewAssistant() {
         <div class="chat-composer">
           <form class="chat-form" id="chat-form">
             <label class="sr-only" for="chat-input">Message</label>
-            <textarea class="chat-input" id="chat-input" rows="1" placeholder="Ask about a ticker, sector or forecast…" ${state.chat.busy ? 'disabled' : ''}></textarea>
-            <button class="chat-send" type="submit" id="chat-send" aria-label="Send message" ${state.chat.busy ? 'disabled' : ''}>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5.5 11.5L12 5l6.5 6.5"/></svg>
+            <textarea class="chat-input" id="chat-input" rows="1" placeholder="Ask about a ticker, sector or forecast…" ${busy ? 'disabled' : ''}></textarea>
+            <button class="chat-send${busy ? ' is-stop' : ''}" type="submit" id="chat-send" aria-label="${busy ? 'Stop response' : 'Send message'}">
+              ${busy ? STOP_SVG : SEND_SVG}
             </button>
           </form>
           <p class="chat-composer-note">Enter to send · Shift + Enter for a new line</p>
@@ -2877,11 +2901,10 @@ function viewAssistant() {
 
 function chatSystemPrompt(cachedRows = []) {
   const share = prefs.share;
-  const length = prefs.style === 'concise' ? 'under 90 words' : prefs.style === 'detailed' ? 'up to 380 words with short sections when helpful' : 'under 200 words unless the user asks for depth';
   const lines = [
     'You are Finanx Assistant, embedded in a browser-based US equity research app.',
     'Use only the supplied context and model output. Do not invent prices, dates or news. If something was not shared with you, say the user has not shared it.',
-    `Reply in markdown, ${length}. Always write a ticker with a dollar sign, like **$NVDA**, on first mention, and use it for every company you name so the app can link each one to its page.`,
+    'Reply in markdown. Answer as fully as the question needs: be complete and specific, but never pad. Always write a ticker with a dollar sign, like **$NVDA**, on first mention, and use it for every company you name so the app can link each one to its page.',
     'Be direct about uncertainty.',
     prefs.actions
       ? 'Never claim a setting changed unless the app reports it.'
@@ -2984,6 +3007,19 @@ function scrollChat() {
   if (log) log.scrollTop = log.scrollHeight;
 }
 
+function syncChatComposer(session = activeSession()) {
+  const busy = chatIsBusy(session?.id);
+  const send = $('#chat-send');
+  if (send) {
+    send.disabled = false;
+    send.classList.toggle('is-stop', busy);
+    send.innerHTML = busy ? STOP_SVG : SEND_SVG;
+    send.setAttribute('aria-label', busy ? 'Stop response' : 'Send message');
+  }
+  const input = $('#chat-input');
+  if (input) input.disabled = busy;
+}
+
 function renderChatPanels() {
   const session = activeSession();
   const log = $('#chat-log');
@@ -2995,31 +3031,45 @@ function renderChatPanels() {
   if (title && session) title.textContent = session.title || 'New chat';
   const list = $('#chat-sessions');
   if (list) list.innerHTML = sessionListHtml(chatSessions());
-  const send = $('#chat-send');
-  if (send) send.disabled = state.chat.busy;
-  const input = $('#chat-input');
-  if (input) input.disabled = state.chat.busy;
+  syncChatComposer(session);
+}
+
+function stopChat(id = state.chat.activeId) {
+  const live = chatLive(id);
+  if (!live) return;
+  live.pending = 'Stopping';
+  live.controller.abort();
+  const box = document.querySelector('#chat-live');
+  if (box) box.innerHTML = liveThoughtsHtml(id);
 }
 
 async function requestReply(session) {
-  state.chat.busy = true;
-  renderChatPanels();
-
+  if (!session || chatIsBusy(session.id)) return;
   const trace = [];
-  state.chat.live = { trace, pending: '', thought: '' };
+  const live = { trace, pending: 'Preparing context', thought: '', controller: new AbortController() };
+  state.chat.live.set(session.id, live);
+  const isActive = () => state.chat.activeId === session.id;
   const showLive = () => {
+    if (!isActive()) return;
     const box = document.querySelector('#chat-live');
-    if (box) box.innerHTML = liveThoughtsHtml();
+    if (box) box.innerHTML = liveThoughtsHtml(session.id);
     scrollChat();
   };
+  const finish = () => {
+    state.chat.live.delete(session.id);
+    touchSession(session);
+    if (isActive()) renderChatPanels();
+  };
+  if (isActive()) renderChatPanels();
+
   const timed = async (label, detail, fn) => {
     const started = performance.now();
-    state.chat.live.pending = label;
+    live.pending = label;
     showLive();
     const value = await fn();
     const ms = performance.now() - started;
     trace.push({ label, detail: typeof detail === 'function' ? detail(value) : detail, ms });
-    state.chat.live.pending = '';
+    live.pending = '';
     showLive();
     return value;
   };
@@ -3031,11 +3081,13 @@ async function requestReply(session) {
 
   if (intent) {
     session.messages.push({ role: 'assistant', content: intent, trace });
-    state.chat.busy = false;
-    touchSession(session);
-    renderChatPanels();
+    finish();
     return;
   }
+
+  let streamMsg = null;
+  let streamIndex = -1;
+  let streamBuffer = '';
 
   try {
     const rows = await timed('Read cached forecasts', (r) => `${(r || []).length} on this device`, () => listForecasts());
@@ -3048,12 +3100,16 @@ async function requestReply(session) {
     } else {
       const history = session.messages.slice(-14).map((m) => ({ role: m.role, content: m.content }));
       const replyMsg = { role: 'assistant', content: '', trace };
+      streamMsg = replyMsg;
       let index = -1;
       let buffer = '';
       let frame = 0;
+      let requestStart = 0;
+      let firstThoughtAt = 0;
+      let firstDeltaAt = 0;
       const paint = () => {
         frame = 0;
-        if (index < 0) return;
+        if (index < 0 || !isActive()) return;
         const el = document.querySelector(`.chat-msg[data-msg="${index}"] .chat-text`);
         if (el) el.innerHTML = renderMarkdown(buffer, knownTicker);
         scrollChat();
@@ -3062,70 +3118,96 @@ async function requestReply(session) {
         if (index >= 0) return;
         session.messages.push(replyMsg);
         index = session.messages.length - 1;
-        renderChatPanels();
+        streamIndex = index;
+        if (isActive()) renderChatPanels();
       };
       const onThought = (chunk) => {
-        state.chat.live.thought += chunk;
-        state.chat.live.pending = 'Reasoning';
+        if (live.controller.signal.aborted) return;
+        if (!firstThoughtAt) firstThoughtAt = performance.now();
+        live.thought += chunk;
+        live.pending = 'Reasoning';
         if (index < 0) showLive();
       };
       const onDelta = (chunk) => {
+        if (live.controller.signal.aborted) return;
+        if (!firstDeltaAt) firstDeltaAt = performance.now();
         buffer += chunk;
-        state.chat.live.pending = '';
+        streamBuffer = buffer;
+        live.pending = '';
         mount();
         if (!frame) frame = requestAnimationFrame(paint);
       };
       const onReset = () => {
+        if (live.controller.signal.aborted) return;
         buffer = '';
+        streamBuffer = '';
         if (frame) { cancelAnimationFrame(frame); frame = 0; }
         paint();
       };
-      const started = performance.now();
+      requestStart = performance.now();
+      live.pending = `Waiting for ${providerName()}`;
+      showLive();
       const reply = await askZai({
         messages: [{ role: 'system', content: context }, ...history],
         thinking: providerDef().native === 'anthropic' || prefs.provider !== 'zai' ? 'off' : 'auto',
         onDelta,
         onThought,
         onReset,
+        signal: live.controller.signal,
       });
-      const ms = performance.now() - started;
-      if (state.chat.live?.thought) {
-        trace.push({ label: 'Reasoning', detail: state.chat.live.thought.replace(/\s+/g, ' ').trim(), ms });
-      }
-      trace.push({
-        label: `Asked ${providerName()} ${activeModel()}`,
-        detail: `${history.length} messages streamed`,
-        ms,
-      });
+      if (live.controller.signal.aborted) throw new Error('stopped');
+      const endedAt = performance.now();
+      const waitingMs = Math.max(1, (firstThoughtAt || firstDeltaAt || endedAt) - requestStart);
+      const reasoningMs = firstThoughtAt ? Math.max(1, (firstDeltaAt || endedAt) - firstThoughtAt) : 0;
+      const respondingMs = firstDeltaAt ? Math.max(1, endedAt - firstDeltaAt) : 0;
+      trace.push({ label: `Waiting for ${providerName()}`, detail: `${history.length} messages sent`, ms: waitingMs });
+      if (live.thought.trim()) trace.push({ label: 'Reasoning', detail: live.thought.trim(), ms: reasoningMs });
+      trace.push({ label: 'Wrote the reply', detail: `${reply.length} characters streamed`, ms: respondingMs });
       if (index < 0) {
         session.messages.push(replyMsg);
-        index = session.messages.length - 1;
+        streamIndex = session.messages.length - 1;
       }
       replyMsg.content = reply;
       replyMsg.trace = trace;
     }
   } catch (error) {
-    const reason = /fetch|network|cors/i.test(error.message || '')
-      ? `the connection to ${providerName()} was blocked or dropped`
-      : error.message;
-    trace.push({ label: `${providerName()} request failed`, detail: reason, ms: 0 });
-    session.messages.push({
-      role: 'assistant',
-      content: `I could not reach ${providerName()} (${reason}). Your conversation is saved, so you can try again with Regenerate.`,
-      trace,
-    });
+    const stopped = live.controller.signal.aborted || /stopped/i.test(error.message || '');
+    if (stopped) {
+      if (live.thought.trim()) trace.push({ label: 'Reasoning', detail: live.thought.trim() });
+      trace.push({ label: 'Stopped', detail: 'You stopped this response.' });
+      if (streamMsg && streamIndex >= 0) {
+        streamMsg.content = streamBuffer || 'Stopped before a reply was written.';
+        streamMsg.trace = trace;
+      } else {
+        session.messages.push({ role: 'assistant', content: 'Stopped before a reply was written.', trace });
+        streamIndex = session.messages.length - 1;
+      }
+    } else {
+      const reason = /fetch|network|cors/i.test(error.message || '')
+        ? `the connection to ${providerName()} was blocked or dropped`
+        : error.message;
+      trace.push({ label: `${providerName()} request failed`, detail: reason, ms: 0 });
+      if (streamMsg && streamIndex >= 0) {
+        streamMsg.content = streamBuffer || `I could not reach ${providerName()} (${reason}). Your conversation is saved, so you can try again with Regenerate.`;
+        streamMsg.trace = trace;
+      } else {
+        session.messages.push({
+          role: 'assistant',
+          content: `I could not reach ${providerName()} (${reason}). Your conversation is saved, so you can try again with Regenerate.`,
+          trace,
+        });
+      }
+    }
   } finally {
-    state.chat.busy = false;
-    state.chat.live = null;
-    touchSession(session);
-    renderChatPanels();
+    finish();
   }
 }
 
 async function sendChat(raw) {
   const text = (raw || '').trim();
-  if (!text || state.chat.busy) return;
+  if (!text) return;
   const session = activeSession();
+  if (chatIsBusy(session.id)) return;
   session.messages.push({ role: 'user', content: text });
   if (session.messages.filter((m) => m.role === 'user').length === 1) {
     session.title = text.length > 46 ? `${text.slice(0, 44)}…` : text;
@@ -3216,6 +3298,11 @@ function mountAssistant() {
 
   $('#chat-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
+    const active = activeSession({ create: false });
+    if (active && chatIsBusy(active.id)) {
+      stopChat(active.id);
+      return;
+    }
     const input = $('#chat-input');
     if (!input) return;
     const value = input.value;
@@ -3263,6 +3350,9 @@ function mountAssistant() {
     const del = e.target.closest('[data-chat-del]');
     if (del) {
       const id = del.dataset.chatDel;
+      const removing = chatSessions().find((s) => s.id === id);
+      if (chatIsBusy(id)) stopChat(id);
+      if (removing) removing.removed = true;
       state.chat.sessions = chatSessions().filter((s) => s.id !== id);
       if (state.chat.activeId === id) state.chat.activeId = state.chat.sessions[0]?.id || null;
       saveSessions(state.chat.sessions);
@@ -3287,7 +3377,7 @@ function mountAssistant() {
     const regen = e.target.closest('[data-chat-regen]');
     if (regen) {
       const session = activeSession({ create: false });
-      if (!session || state.chat.busy) return;
+      if (!session || chatIsBusy(session.id)) return;
       while (session.messages.length && session.messages[session.messages.length - 1].role === 'assistant') session.messages.pop();
       if (!session.messages.length) return;
       touchSession(session);

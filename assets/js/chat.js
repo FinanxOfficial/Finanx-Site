@@ -121,8 +121,10 @@ function safeHref(href) {
 export function renderMarkdown(input, isTicker = null) {
   let text = escapeHtml(input);
   const blocks = [];
-  text = text.replace(/```([\s\S]*?)```/g, (_, code) => {
-    blocks.push(`<pre class="md-code"><code>${code.trim()}</code></pre>`);
+  text = text.replace(/```([^\n`]*)\n?([\s\S]*?)```/g, (_, info, code) => {
+    const lang = String(info || '').trim().split(/\s+/)[0].replace(/[^\w+#.-]/g, '').slice(0, 24);
+    const label = lang ? `<span class="md-lang">${lang}</span>` : '';
+    blocks.push(`<pre class="md-code">${label}<code>${code.replace(/^\n/, '').trim()}</code></pre>`);
     return `\u0000${blocks.length - 1}\u0000`;
   });
 
@@ -257,10 +259,16 @@ function replyText(data) {
   return typeof content === 'string' ? content.trim() : '';
 }
 
-export async function callZai({ key, model, messages, timeout = 45000, thinking = 'auto', provider = 'zai', endpoint = '', maxTokens = 1200 }) {
+export async function callZai({ key, model, messages, timeout = 45000, thinking = 'auto', provider = 'zai', endpoint = '', maxTokens = 1200, signal = null }) {
   if (!key) throw new Error('missing key');
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  const relay = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', relay, { once: true });
+  }
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeout);
   const send = async (allowThinking) => {
     const { url, init } = buildRequest({
       provider, endpoint, key, model, messages, stream: false,
@@ -280,18 +288,25 @@ export async function callZai({ key, model, messages, timeout = 45000, thinking 
     if (second) return second;
     throw new Error('empty reply');
   } catch (error) {
-    if (controller.signal.aborted) throw new Error('request timed out');
+    if (controller.signal.aborted) throw new Error(timedOut ? 'request timed out' : 'stopped');
     throw error;
   } finally {
     clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', relay);
   }
 }
 
 /** Streaming transport: yields text as the model writes it. */
-export async function streamZai({ key, model, messages, timeout = 45000, onDelta, onThought = null, thinking = 'off', provider = 'zai', endpoint = '', maxTokens = 1200 }) {
+export async function streamZai({ key, model, messages, timeout = 45000, onDelta, onThought = null, thinking = 'off', provider = 'zai', endpoint = '', maxTokens = 1200, signal = null }) {
   if (!key) throw new Error('missing key');
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  const relay = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', relay, { once: true });
+  }
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeout);
   try {
     const { url, init } = buildRequest({ provider, endpoint, key, model, messages, stream: true, thinking, maxTokens: thinking === 'off' || provider !== 'zai' ? maxTokens : maxTokens + 1400 });
     const res = await fetch(url, { ...init, signal: controller.signal });
@@ -329,9 +344,10 @@ export async function streamZai({ key, model, messages, timeout = 45000, onDelta
     }
     return full.trim();
   } catch (error) {
-    if (controller.signal.aborted) throw new Error('request timed out');
+    if (controller.signal.aborted) throw new Error(timedOut ? 'request timed out' : 'stopped');
     throw error;
   } finally {
     clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', relay);
   }
 }

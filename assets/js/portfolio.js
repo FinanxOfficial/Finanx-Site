@@ -167,7 +167,7 @@ function peakInfo(a, price) {
  * Turn the forecast, the position and the news tone into plain actions.
  * Several can be returned and a sell can be a fraction of the shares.
  */
-export function suggestActions({ stocks, analysisOf, newsItems, watch, limit = 6 }) {
+export function suggestActions({ stocks, analysisOf, newsItems, watch, limit = 3 }) {
   const held = positions();
   const byIndex = new Map(stocks.map((s) => [s.symbol, s]));
   const out = [];
@@ -189,43 +189,31 @@ export function suggestActions({ stocks, analysisOf, newsItems, watch, limit = 6
     const view = `30-day forecast ${pct(move)}, score ${Math.round(a.score)}, confidence ${Math.round(conf)}%.`;
 
     if (!owned) {
-      const dip = Number.isFinite(a.exp5) && a.exp5 < -0.01;
-      if (move >= 0.025 && z >= 0.45 && conf >= 45 && a.score >= 60 && !sellSignal) {
-        if (dip) {
-          out.push({ symbol, action: 'wait', label: 'Wait for a dip', tone: 'flat', priority: 40 + move * 100,
-            text: `${view} The next week looks soft, so buying a little later may give a better entry.${news}` });
-        } else {
-          out.push({ symbol, action: 'buy', label: 'Buy', tone: 'up', priority: 60 + move * 150 + (conf - 45) / 5,
-            text: `${view} Risk-adjusted strength is ${z.toFixed(1)}.${news}` });
-        }
+      /* Only a clean, well-supported setup earns a suggestion. A soft week is
+         not a reason to tell someone to wait, so it is left out entirely. */
+      const softEntry = Number.isFinite(a.exp5) && a.exp5 < -0.02;
+      if (move >= 0.035 && z >= 0.7 && conf >= 55 && a.score >= 65 && !sellSignal && !softEntry) {
+        out.push({ symbol, action: 'buy', label: 'Buy', tone: 'up', priority: 60 + move * 150 + (conf - 45) / 5,
+          text: `${view} Risk-adjusted strength is ${z.toFixed(1)}.${news}` });
       }
       return;
     }
 
     const cost = pos.cost;
-    const days = pos.firstTs ? (Date.now() - pos.firstTs) / 86_400_000 : 0;
     const pl = cost ? price / cost - 1 : null;
     const since = cost ? `Bought near ${usd(cost)}, now ${usd(price)} (${pct(pl)}).` : `Now ${usd(price)}.`;
     const peaked = peak && peak.day <= 5 && peak.gain < 0.012 && peak.fadeAfter < -0.004;
 
-    if (move <= -0.03 || (move < -0.012 && sellSignal)) {
+    if (move <= -0.035 || (move < -0.018 && sellSignal)) {
       out.push({ symbol, action: 'sell', label: 'Sell all', fraction: 1, tone: 'down', priority: 90 + Math.abs(move) * 100,
         text: `${since} ${view} The model expects further weakness.${news}` });
-    } else if (peaked || (pl !== null && pl > 0.08 && move < 0.005)) {
+    } else if (pl !== null && pl > 0.03 && peaked) {
       const fraction = move < -0.01 ? 0.75 : 0.5;
       out.push({ symbol, action: 'trim', label: `Sell ${Math.round(fraction * 100)}%`, fraction, tone: 'down', priority: 80,
         text: `${since} ${view} The forecast flattens${peak ? ` about ${peak.day} days out` : ''}, so locking in part of the gain fits.${news}` });
-    } else if (pl !== null && pl < -0.05 && move >= 0.02 && a.score >= 58 && conf >= 45 && !sellSignal) {
+    } else if (pl !== null && pl < -0.06 && move >= 0.025 && a.score >= 62 && conf >= 50 && !sellSignal) {
       out.push({ symbol, action: 'add', label: 'Buy more', fraction: 0.25, tone: 'up', priority: 65 + move * 100,
         text: `${since} ${view} The forecast still points up, so adding about a quarter more lowers your average price.${news}` });
-    } else if (move >= 0.008) {
-      out.push({ symbol, action: 'hold', label: 'Hold', tone: 'flat', priority: 30 + move * 100,
-        text: `${since} ${view} The forecast still rises, so there is no reason to sell yet.${news}` });
-    } else if (days > 30) {
-      out.push({ symbol, action: 'trim', label: 'Sell 25%', fraction: 0.25, tone: 'down', priority: 55,
-        text: `${since} Held for ${Math.round(days)} days with little forecast upside left (${pct(move)}).${news}` });
-    } else {
-      out.push({ symbol, action: 'hold', label: 'Hold', tone: 'flat', priority: 20, text: `${since} ${view}${news}` });
     }
   };
 
@@ -234,13 +222,12 @@ export function suggestActions({ stocks, analysisOf, newsItems, watch, limit = 6
   const pool = [...(watch || [])];
   for (const s of stocks) {
     const a = analysisOf(s.symbol);
-    if (a && Number.isFinite(a.exp21) && a.exp21 > 0.02 && a.score >= 60) pool.push(s.symbol);
+    if (a && Number.isFinite(a.exp21) && a.exp21 > 0.03 && a.score >= 65) pool.push(s.symbol);
   }
   for (const sym of pool) {
     if (seen.has(sym)) continue;
     seen.add(sym);
     consider(sym);
   }
-  const rank = (x) => x.priority + (x.action === 'hold' ? -15 : 0);
-  return out.sort((a, b) => rank(b) - rank(a)).slice(0, limit);
+  return out.sort((a, b) => b.priority - a.priority).slice(0, limit);
 }
