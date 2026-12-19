@@ -1848,7 +1848,7 @@ function viewPortfolio() {
     <hr class="div" />
     ${sectionHtml('holdings', { title: 'Holdings' }, connections.map(portfolioAccountHtml).join(''))}
     <hr class="div" />
-    ${sectionHtml('activity', { title: 'Engine activity' }, `<div id="trade-feed">${recentTradesHtml()}</div>`)}
+    ${sectionHtml('activity', { title: 'Engine activity' }, `<div id="engine-status">${engineStatusHtml()}</div><div id="trade-feed">${recentTradesHtml()}</div>`)}
     <p class="fine-print">Values come from the broker and its cached snapshot, which may lag the live market. Nothing here is investment advice.</p>
   </div>`;
 }
@@ -2693,19 +2693,61 @@ function drainApprovals() {
 /* Autotrading engine                                                 */
 /* ------------------------------------------------------------------ */
 
-const ENGINE_INTERVAL = 2 * 60 * 1000;
+const ENGINE_INTERVAL = 20 * 1000;
+const MAX_TRADES_PER_MIN = 40;
+const tradeStamps = [];
+let engineWorker = null;
+
+function tradesLastMinute() {
+  const cut = Date.now() - 60000;
+  while (tradeStamps.length && tradeStamps[0] < cut) tradeStamps.shift();
+  return tradeStamps.length;
+}
+
+/** A worker timer keeps ticking in background tabs, where setInterval is throttled to once a minute. */
+function startEngineClock() {
+  if (engineWorker) return;
+  try {
+    const blob = new Blob(['setInterval(()=>postMessage(1),' + ENGINE_INTERVAL + ')'], { type: 'text/javascript' });
+    engineWorker = new Worker(URL.createObjectURL(blob));
+    engineWorker.onmessage = () => runAutotrade();
+  } catch {
+    engineWorker = null;
+    state.autotradeTimer = setInterval(runAutotrade, ENGINE_INTERVAL);
+  }
+}
+
+function stopEngineClock() {
+  if (engineWorker) { engineWorker.terminate(); engineWorker = null; }
+  clearInterval(state.autotradeTimer);
+  state.autotradeTimer = null;
+}
+
+function engineStatusHtml() {
+  const e = state.engineInfo;
+  if (!e) return '<p class="muted-line engine-line">Engine starting…</p>';
+  const mode = e.modes.length ? e.modes.join(', ') : 'off';
+  const market = marketSession();
+  return `<p class="muted-line engine-line"><strong>${e.running ? 'Running' : 'Idle'}</strong> · mode ${esc(mode)} · checks every ${ENGINE_INTERVAL / 1000}s · last pass ${esc(timeAgo(new Date(e.at).toISOString()))} · ${esc(market.label)}${market.open ? '' : ', orders queue until the next open'}</p>
+  <p class="fine-print engine-line">${esc(e.note)}</p>
+  ${e.rejected.length ? `<ul class="engine-why">${e.rejected.slice(0, 5).map((r) => `<li><a class="ticker-link" href="#/stock/${esc(r.symbol)}">${esc(r.symbol)}</a><span>${esc(r.reason)}</span></li>`).join('')}</ul>` : ''}`;
+}
+
+function paintEngineStatus() {
+  const el = $('#engine-status');
+  if (el) el.innerHTML = engineStatusHtml();
+}
 
 function scheduleAutotrade() {
   if (!state.cloud?.signedIn) {
-    clearInterval(state.autotradeTimer);
-    state.autotradeTimer = null;
+    stopEngineClock();
     return;
   }
   // Anything still waiting from an earlier session is offered straight away.
   cloud.pendingProposals().forEach(showApprovalPopup);
-  if (state.autotradeTimer) return;
-  setTimeout(runAutotrade, 3000);
-  state.autotradeTimer = setInterval(runAutotrade, ENGINE_INTERVAL);
+  if (engineWorker || state.autotradeTimer) return;
+  setTimeout(runAutotrade, 2000);
+  startEngineClock();
 }
 
 function proposalsTodayFor(connectionId) {
@@ -2723,9 +2765,14 @@ function proposalsTodayFor(connectionId) {
  */
 async function runAutotrade() {
   if (state.autotradeBusy || !state.index || !state.cloud?.signedIn) return;
-  if (!marketSession().open) return;
   const connections = cloud.tradingConnections().filter((c) => c.status === 'connected' && ['ask', 'full'].includes(c.autotrade_mode));
-  if (!connections.length) return;
+  const info = { at: Date.now(), running: connections.length > 0, modes: [...new Set(connections.map((c) => c.autotrade_mode))], rejected: [], note: '' };
+  state.engineInfo = info;
+  if (!connections.length) {
+    info.note = 'No trading connection is set to Ask first or Full automation.';
+    paintEngineStatus();
+    return;
+  }
   state.autotradeBusy = true;
   try {
     const positions = state.cloud?.positions || [];
@@ -2734,9 +2781,13 @@ async function runAutotrade() {
       analysisOf: analysis,
       newsItems: newsItems(),
       watch: [...state.watch],
-      limit: 8,
+      limit: 40,
       positionMap: positionsMap(positions),
     });
+    info.note = rows.length
+      ? `${rows.length} candidate${rows.length === 1 ? '' : 's'} this pass.`
+      : (scoredList().length > 20 ? 'No stock currently meets the suggestion threshold.' : 'Waiting for forecasts to finish loading.');
+    let acted = 0;
     for (const connection of connections) {
       const risk = riskOf(connection);
       const account = accountOf(connection);
@@ -2744,12 +2795,14 @@ async function runAutotrade() {
       let placed = 0;
       const pending = cloud.pendingProposals().filter((p) => p.connection_id === connection.id);
       for (const suggestion of rows) {
-        const used = proposalsTodayFor(connection.id) + (connection.autotrade_mode === 'ask' ? pending.length + placed : 0);
-        if (used >= Number(risk.maxDailyTrades)) break;
-        if (declinedRecently(suggestion.symbol, connection.id)) continue;
+        if (tradesLastMinute() >= MAX_TRADES_PER_MIN) { info.note += ' Per-minute trade cap reached.'; break; }
+        const used = proposalsTodayFor(connection.id) + (connection.autotrade_mode === 'ask' ? pending.length : 0);
+        if (used >= Number(risk.maxDailyTrades)) { info.note += ' Daily trade limit reached.'; break; }
+        const why = (reason) => info.rejected.push({ symbol: suggestion.symbol, reason });
+        if (declinedRecently(suggestion.symbol, connection.id)) { why('Declined by you in the last 24 hours.'); continue; }
         if ((state.cloud?.proposals || []).some((p) => p.symbol === suggestion.symbol
           && p.connection_id === connection.id
-          && Date.now() - new Date(p.created_at).getTime() < 24 * 60 * 60 * 1000)) continue;
+          && Date.now() - new Date(p.created_at).getTime() < 24 * 60 * 60 * 1000)) { why('Already traded or proposed today.'); continue; }
         const plan = buildTradePlan({
           suggestion,
           stock: stock(suggestion.symbol),
@@ -2758,14 +2811,17 @@ async function runAutotrade() {
           brokerPosition: brokerPositionFor(positions, connection.id, suggestion.symbol),
           buyingPower: Number.isFinite(budget) ? budget : account.buyingPower,
         });
-        if (!plan) continue;
+        if (!plan) { why('Could not size an order with the available cash.'); continue; }
         const review = reviewTradePlan(plan);
-        if (review.decision !== 'approve') continue;
-        const created = await cloud.createProposal({ ...plan, ai_review: review });
+        if (review.decision !== 'approve') { why(review.reason); continue; }
+        let created;
+        try { created = await cloud.createProposal({ ...plan, ai_review: review }); } catch (error) { why(String(error.message || error).slice(0, 100)); continue; }
         if (!created?.id) continue;
         if (plan.side === 'buy' && Number.isFinite(budget)) budget -= plan.quantity * (stock(plan.symbol)?.price || 0);
         placed += 1;
+        acted += 1;
         if (connection.autotrade_mode === 'full') {
+          tradeStamps.push(Date.now());
           try {
             const result = await cloud.executeProposal(created.id);
             openTradeNotice({ ...plan, ...created, ai_review: review });
@@ -2776,12 +2832,18 @@ async function runAutotrade() {
         } else {
           showApprovalPopup({ ...plan, ...created, ai_review: review });
         }
-        refreshApprovals();
-        if (placed >= 3) break;
       }
     }
-  } catch { /* a background pass must never break the app */ }
-  finally { state.autotradeBusy = false; }
+    if (acted) info.note += ` Acted on ${acted}.`;
+    if (acted) refreshApprovals();
+  } catch (error) {
+    info.note = `Engine error: ${String(error.message || error).slice(0, 120)}`;
+  } finally {
+    state.autotradeBusy = false;
+    paintEngineStatus();
+    const feed = $('#trade-feed');
+    if (feed) feed.innerHTML = recentTradesHtml();
+  }
 }
 
 function viewSettings() {

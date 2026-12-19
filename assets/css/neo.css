@@ -1814,3 +1814,7 @@ hr.mini-div { background: var(--divider) !important; }
 #broker-settings > .panel + .panel,
 #asst-settings > .panel + .panel { margin-top: var(--space-5); padding-top: var(--space-5); border-top: 1px solid var(--faint-2); }
 .blk .panel-head h3 { font-size: var(--text-base); font-weight: 600; }
+.engine-line { margin: 0 0 var(--space-2); }
+.engine-why { list-style: none; margin: var(--space-2) 0 var(--space-4); padding: 0; font-size: var(--text-xs); color: var(--text-faint); }
+.engine-why li { display: flex; gap: var(--space-3); padding: 4px 0; border-top: 1px solid var(--faint-2); }
+.engine-why li:first-child { border-top: 0; }
