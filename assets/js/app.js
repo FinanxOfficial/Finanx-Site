@@ -2618,8 +2618,9 @@ function openTradeTicket({ symbol, side = 'buy', quantity = null, connectionId =
 
   const conn = () => connections.find((c) => c.id === form.connectionId);
   const held = () => Number(brokerPositionFor(state.cloud?.positions || [], form.connectionId, s.symbol)?.quantity) || 0;
-  const num = (v) => { const n = Number(v); return Number.isFinite(n) && v !== '' ? n : null; };
-  const refPrice = () => (form.orderType === 'limit' || form.orderType === 'stop_limit') && num(form.limit) ? num(form.limit)
+  const num = (v) => { const t = String(v ?? '').trim().replace(',', '.'); if (!t) return null; const n = Number(t); return Number.isFinite(n) ? n : null; };
+  const limitOf = () => num(form.limit) ?? s.price;
+  const refPrice = () => (form.orderType === 'limit' || form.orderType === 'stop_limit') ? limitOf()
     : form.orderType === 'stop' && num(form.trigger) ? num(form.trigger) : s.price;
 
   const problems = () => {
@@ -2627,14 +2628,49 @@ function openTradeTicket({ symbol, side = 'buy', quantity = null, connectionId =
     const q = num(form.quantity);
     const c = conn();
     const account = accountOf(c);
-    if (!q || q <= 0) out.push('Enter how many shares.');
-    if (form.orderType !== 'market' && form.orderType !== 'stop' && !(num(form.limit) > 0)) out.push('Enter a limit price.');
+    if (String(form.quantity).trim() && q === null) out.push('Shares must be a number, decimals are fine.');
+    else if (!q || q <= 0) out.push('Enter how many shares.');
+    if (num(form.limit) !== null && !(num(form.limit) > 0)) out.push('Limit price must be above zero.');
     if ((form.orderType === 'stop' || form.orderType === 'stop_limit') && !(num(form.trigger) > 0)) out.push('Enter the stop trigger price.');
     if (form.side === 'sell' && q && q > held() + 1e-6) out.push(`You hold ${+held().toFixed(4)} shares.`);
     if (form.side === 'buy' && q && Number.isFinite(account.buyingPower) && q * refPrice() > account.buyingPower * 1.001 && account.currency === 'USD') out.push('That is more than your buying power.');
     if (form.side === 'buy' && num(form.stop) !== null && num(form.stop) >= refPrice()) out.push('Stop loss must be below the entry price.');
     if (form.side === 'buy' && num(form.take) !== null && num(form.take) <= refPrice()) out.push('Take profit must be above the entry price.');
     return out;
+  };
+
+  const paint = () => {
+    const c = conn();
+    const account = accountOf(c);
+    const q = num(form.quantity) || 0;
+    const value = q * refPrice();
+    const type = ORDER_TYPES.find(([id]) => id === form.orderType);
+    const issues = problems();
+    const plan = q > 0 ? {
+      connection_id: form.connectionId, symbol: s.symbol, side: form.side, quantity: q,
+      stop_price: num(form.stop), forecast21: analysis(s.symbol)?.exp21 ?? null,
+      confidence: analysis(s.symbol)?.confidence ?? null, score: analysis(s.symbol)?.score ?? null, sector: s.sector || null,
+    } : null;
+    const review = plan && !issues.length ? reviewTrade(plan, {
+      stock: s, analysis: analysis(s.symbol), connection: c,
+      positions: cloud.positionsFor(form.connectionId).map((p) => ({ ...p, sector: p.sector || stock(p.symbol)?.sector || null })),
+      tone: newsTone(s.symbol, s.name), tradesToday: 0,
+    }) : null;
+    const live = wrap.querySelector('[data-live]');
+    if (live) live.innerHTML = `<div class="plan-grid">
+        <div><span>Estimated value</span><strong class="num">${q ? `$${fmtPrice(value)}` : '—'}</strong></div>
+        <div><span>Buying power</span><strong class="num">${moneyOf(account.buyingPower, account.currency)}</strong></div>
+        <div><span>Order</span><strong>${esc(type?.[1] || '')} · ${esc(form.tif === 'gtc' ? 'GTC' : 'Day')}</strong></div>
+        <div><span>Account</span><strong>${esc(c.label)}</strong></div>
+      </div>
+      ${review ? `<p class="approval-review" data-tone="${review.decision === 'approve' ? 'up' : 'down'}">Risk check · ${review.decision === 'approve' ? 'looks fine' : 'caution'} · ${esc(review.reason)}</p>` : ''}
+      ${issues.length ? `<p class="approval-review" data-tone="down">${esc(issues[0])}</p>` : ''}`;
+    const send = wrap.querySelector('[data-send]');
+    if (send) {
+      const label = `${form.side === 'buy' ? 'Buy' : 'Sell'} ${q ? String(+q.toFixed(6)) : ''} ${s.symbol}`;
+      if (send.textContent !== label) send.textContent = label;
+      send.disabled = issues.length > 0 || send.dataset.busy === '1';
+    }
   };
 
   const draw = () => {
@@ -2667,35 +2703,29 @@ function openTradeTicket({ symbol, side = 'buy', quantity = null, connectionId =
       </div>
       <div class="field-row">
         ${connections.length > 1 ? `<label class="field"><span>Account</span><select class="select" data-f="connectionId">${connections.map((x) => `<option value="${esc(x.id)}" ${x.id === form.connectionId ? 'selected' : ''}>${esc(x.label)} · ${esc(x.environment === 'paper' ? 'paper' : 'live')}</option>`).join('')}</select></label>` : ''}
-        <label class="field"><span>Shares</span><input class="input" data-f="quantity" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${esc(form.quantity)}" /></label>
+        <label class="field"><span>Shares</span><input class="input" data-f="quantity" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="0" value="${esc(form.quantity)}" /></label>
         <label class="field"><span>Order type</span><select class="select" data-f="orderType">${ORDER_TYPES.map(([id, label]) => `<option value="${id}" ${id === form.orderType ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
         <label class="field"><span>Time in force</span><select class="select" data-f="tif"><option value="day" ${form.tif === 'day' ? 'selected' : ''}>Day</option><option value="gtc" ${form.tif === 'gtc' ? 'selected' : ''}>Good till cancelled</option></select></label>
       </div>
       <p class="fine-print ticket-hint">${esc(type?.[2] || '')}</p>
       <div class="field-row">
-        ${form.orderType === 'limit' || form.orderType === 'stop_limit' ? `<label class="field"><span>Limit price</span><input class="input" data-f="limit" type="number" inputmode="decimal" min="0" step="any" placeholder="${fmtPrice(s.price)}" value="${esc(form.limit)}" /></label>` : ''}
-        ${form.orderType === 'stop' || form.orderType === 'stop_limit' ? `<label class="field"><span>Stop trigger</span><input class="input" data-f="trigger" type="number" inputmode="decimal" min="0" step="any" placeholder="${fmtPrice(s.price)}" value="${esc(form.trigger)}" /></label>` : ''}
-        ${form.side === 'buy' ? `<label class="field"><span>Stop loss (optional)</span><input class="input" data-f="stop" type="number" inputmode="decimal" min="0" step="any" placeholder="${fmtPrice(s.price * (1 - riskOf(c).stopLossPct / 100))}" value="${esc(form.stop)}" /></label>
-        <label class="field"><span>Take profit (optional)</span><input class="input" data-f="take" type="number" inputmode="decimal" min="0" step="any" placeholder="${fmtPrice(s.price * 1.1)}" value="${esc(form.take)}" /></label>` : ''}
+        ${form.orderType === 'limit' || form.orderType === 'stop_limit' ? `<label class="field"><span>Limit price (optional)</span><input class="input" data-f="limit" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="Current ${fmtPrice(s.price)}" value="${esc(form.limit)}" /></label>` : ''}
+        ${form.orderType === 'stop' || form.orderType === 'stop_limit' ? `<label class="field"><span>Stop trigger</span><input class="input" data-f="trigger" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="${fmtPrice(s.price)}" value="${esc(form.trigger)}" /></label>` : ''}
+        ${form.side === 'buy' ? `<label class="field"><span>Stop loss (optional)</span><input class="input" data-f="stop" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="${fmtPrice(s.price * (1 - riskOf(c).stopLossPct / 100))}" value="${esc(form.stop)}" /></label>
+        <label class="field"><span>Take profit (optional)</span><input class="input" data-f="take" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="${fmtPrice(s.price * 1.1)}" value="${esc(form.take)}" /></label>` : ''}
       </div>
       <div class="ticket-quick">
         ${form.side === 'sell' && held() ? [25, 50, 100].map((p) => `<button class="btn btn-sm" type="button" data-pct="${p}">${p === 100 ? 'All' : `${p}%`}</button>`).join('') : ''}
         ${form.side === 'buy' && Number.isFinite(account.buyingPower) && account.currency === 'USD' ? [10, 25, 50].map((p) => `<button class="btn btn-sm" type="button" data-pct="${p}">${p}% of cash</button>`).join('') : ''}
       </div>
-      <div class="plan-grid">
-        <div><span>Estimated value</span><strong class="num">${q ? `$${fmtPrice(value)}` : '—'}</strong></div>
-        <div><span>Buying power</span><strong class="num">${moneyOf(account.buyingPower, account.currency)}</strong></div>
-        <div><span>Order</span><strong>${esc(type?.[1] || '')} · ${esc(form.tif === 'gtc' ? 'GTC' : 'Day')}</strong></div>
-        <div><span>Account</span><strong>${esc(c.label)}</strong></div>
-      </div>
-      ${review ? `<p class="approval-review" data-tone="${review.decision === 'approve' ? 'up' : 'down'}">Risk check · ${review.decision === 'approve' ? 'looks fine' : 'caution'} · ${esc(review.reason)}</p>` : ''}
-      ${issues.length ? `<p class="approval-review" data-tone="down">${esc(issues[0])}</p>` : ''}
+      <div data-live></div>
       <p class="asst-test-result" data-status role="status" aria-live="polite"></p>
       <div class="sheet-actions">
         <button class="btn" type="button" data-cancel>Cancel</button>
-        <button class="btn btn-primary ticket-send" type="button" data-send ${issues.length ? 'disabled' : ''} ${form.side === 'sell' ? 'data-tone="down"' : ''}>${esc(form.side === 'buy' ? 'Buy' : 'Sell')} ${q ? esc(String(+q.toFixed(4))) : ''} ${esc(s.symbol)} · send to ${esc(c.label)}</button>
+        <button class="btn btn-primary ticket-send" type="button" data-send></button>
       </div>
     </div>`;
+    paint();
     if (lastFocus) {
       const el = wrap.querySelector(`[data-f="${lastFocus}"]`);
       if (el) { el.focus(); try { const n = el.value.length; el.setSelectionRange(n, n); } catch { /* number inputs have no selection */ } }
@@ -2705,12 +2735,11 @@ function openTradeTicket({ symbol, side = 'buy', quantity = null, connectionId =
   wrap.addEventListener('input', (e) => {
     const f = e.target.dataset?.f;
     if (!f || e.target.tagName === 'SELECT') return;
-    form[f] = e.target.value;
-    // Only the derived parts need repainting while typing.
-    const keep = e.target;
-    draw();
-    const el = wrap.querySelector(`[data-f="${f}"]`);
-    if (el && el !== keep) { el.focus(); try { el.setSelectionRange(el.value.length, el.value.length); } catch { /* number input */ } }
+    // Keep digits, one separator; never rebuild the sheet while typing.
+    const clean = e.target.value.replace(/[^0-9.,]/g, '');
+    if (clean !== e.target.value) e.target.value = clean;
+    form[f] = clean;
+    paint();
   });
   wrap.addEventListener('change', (e) => {
     const f = e.target.dataset?.f;
@@ -2724,7 +2753,8 @@ function openTradeTicket({ symbol, side = 'buy', quantity = null, connectionId =
       const p = Number(pctBtn.dataset.pct) / 100;
       if (form.side === 'sell') form.quantity = String(Math.floor(held() * p * 10000) / 10000);
       else form.quantity = String(Math.floor((accountOf(conn()).buyingPower * p / refPrice()) * 10000) / 10000);
-      draw();
+      const qi = wrap.querySelector('[data-f="quantity"]'); if (qi) qi.value = form.quantity;
+      paint();
       return;
     }
     if (e.target.closest('[data-cancel]')) { close(); return; }
@@ -2734,6 +2764,7 @@ function openTradeTicket({ symbol, side = 'buy', quantity = null, connectionId =
     const issues = problems();
     if (issues.length) { status.dataset.tone = 'down'; status.textContent = issues[0]; return; }
     send.disabled = true;
+    send.dataset.busy = '1';
     status.dataset.tone = '';
     status.textContent = 'Sending order…';
     const q = num(form.quantity);
@@ -2742,7 +2773,7 @@ function openTradeTicket({ symbol, side = 'buy', quantity = null, connectionId =
     const proposal = {
       connection_id: form.connectionId, symbol: s.symbol, side: form.side, quantity: q,
       order_type: form.orderType,
-      limit_price: form.orderType === 'limit' || form.orderType === 'stop_limit' ? num(form.limit) : null,
+      limit_price: form.orderType === 'limit' || form.orderType === 'stop_limit' ? limitOf() : null,
       trigger_price: form.orderType === 'stop' || form.orderType === 'stop_limit' ? num(form.trigger) : null,
       stop_price: form.side === 'buy' ? num(form.stop) : null,
       take_profit: form.side === 'buy' ? num(form.take) : null,
@@ -2756,7 +2787,7 @@ function openTradeTicket({ symbol, side = 'buy', quantity = null, connectionId =
       rationale: `${source === 'assistant' ? 'Placed from the assistant' : 'Placed by hand'}: ${form.side} ${q} ${s.symbol}, ${typeLabel?.toLowerCase()} order, ${form.tif === 'gtc' ? 'good till cancelled' : 'day'}.`,
     };
     try {
-      const created = await cloud.createProposal(proposal);
+      const created = await holdApprovals(() => cloud.createProposal(proposal));
       try {
         const result = await cloud.executeProposal(created.id);
         close();
@@ -2770,7 +2801,8 @@ function openTradeTicket({ symbol, side = 'buy', quantity = null, connectionId =
     } catch (error) {
       status.dataset.tone = 'down';
       status.textContent = String(error.message || error).slice(0, 220);
-      send.disabled = false;
+      send.dataset.busy = '';
+      paint();
     }
   });
   draw();
@@ -2810,7 +2842,7 @@ function tradeFacts(p) {
   const currency = accountOf(connection).currency;
   const notional = planNotional(p, s?.price);
   return `<div class="plan-grid">
-    <div><span>Order</span><strong>Market · ${esc(p.side)}</strong></div>
+    <div><span>Order</span><strong>${esc(String(p.order_type || 'market').replace('_', ' '))} · ${esc(p.side)}</strong></div>
     <div><span>Quantity</span><strong class="num">${esc(String(+Number(p.quantity).toFixed(4)))}</strong></div>
     ${notional ? `<div><span>Value</span><strong class="num">${moneyOf(notional, currency)}</strong></div>` : ''}
     ${Number.isFinite(Number(p.stop_price)) ? `<div><span>Stop loss</span><strong class="num">$${fmtPrice(Number(p.stop_price))}</strong></div>` : ''}
@@ -2819,24 +2851,38 @@ function tradeFacts(p) {
   </div>`;
 }
 
-/** Shown after the engine has placed an order on its own. */
+/** Small, non-blocking confirmation at the bottom of the screen. */
 function openTradeNotice(p, { ok = true, message = '', title = '' } = {}) {
-  const wrap = document.createElement('div');
-  wrap.className = 'sheet-backdrop trade-popup';
-  wrap.innerHTML = `<div class="sheet confirm-sheet" role="dialog" aria-modal="true" aria-label="Trade ${ok ? 'placed' : 'failed'}">
-    <div class="trade-pop-head" data-tone="${ok ? (p.side === 'buy' ? 'up' : 'down') : 'down'}">
-      <span class="trade-pop-kicker">${ok ? (title || 'Order placed automatically') : 'Automated order failed'}</span>
-      <h3>${esc(p.side === 'buy' ? 'Bought' : 'Sold')} ${esc(String(+Number(p.quantity).toFixed(4)))} ${esc(p.symbol)}</h3>
-    </div>
-    ${ok ? tradeFacts(p) : ''}
-    <p class="confirm-copy">${esc(ok ? (p.rationale || '') : message)}</p>
-    ${ok && p.ai_review?.reason ? `<p class="approval-review" data-tone="up">Risk engine · ${esc(p.ai_review.reason)}${Number.isFinite(Number(p.ai_review.confidence)) ? ` · ${Math.round(Number(p.ai_review.confidence))}%` : ''}</p>` : ''}
-    <div class="sheet-actions"><a class="btn" href="#/portfolio" data-close>View portfolio</a><button class="btn btn-primary" type="button" data-close>Done</button></div>
-  </div>`;
-  document.body.appendChild(wrap);
-  const close = () => wrap.remove();
-  wrap.addEventListener('click', (e) => { if (e.target === wrap || e.target.closest('[data-close]')) close(); });
-  setTimeout(() => { if (wrap.isConnected) close(); }, 20000);
+  let stack = document.querySelector('.trade-toasts');
+  if (!stack) {
+    stack = document.createElement('div');
+    stack.className = 'trade-toasts';
+    stack.setAttribute('role', 'status');
+    stack.setAttribute('aria-live', 'polite');
+    document.body.appendChild(stack);
+  }
+  const qty = +Number(p.quantity).toFixed(4);
+  const notional = planNotional(p, stock(p.symbol)?.price);
+  const connection = (state.cloud?.connections || []).find((c) => c.id === p.connection_id);
+  const money = notional ? moneyOf(notional, accountOf(connection).currency) : '';
+  const verb = p.side === 'buy' ? 'bought' : 'sold';
+  const queued = ok && !marketSession().open && (p.order_type || 'market') === 'market';
+  const head = ok ? `${money ? `${money} ` : `${qty} shares `}${verb} of ${p.symbol}` : `${p.symbol} order failed`;
+  const sub = ok ? `${qty} share${qty === 1 ? '' : 's'}${queued ? ' · queued, fills at the next open' : ''}` : message;
+  const el = document.createElement('div');
+  el.className = 'trade-toast';
+  el.dataset.tone = ok ? (p.side === 'buy' ? 'up' : 'down') : 'warn';
+  el.innerHTML = `<strong>${esc(head)}</strong><span>${esc(sub)}</span>`;
+  stack.appendChild(el);
+  while (stack.children.length > 4) stack.firstChild.remove();
+  setTimeout(() => { el.classList.add('is-leaving'); setTimeout(() => el.remove(), 300); }, ok ? 5000 : 9000);
+}
+
+let approvalHold = 0;
+/** While an order is being created and sent, its pending row must not surface as an approval popup. */
+async function holdApprovals(fn) {
+  approvalHold += 1;
+  try { return await fn(); } finally { setTimeout(() => { approvalHold = Math.max(0, approvalHold - 1); }, 1500); }
 }
 
 const shownApprovals = new Set();
@@ -2845,7 +2891,9 @@ let approvalOpen = false;
 
 /** Ask-first mode: one tap approves and places the order, one tap declines. */
 function showApprovalPopup(proposal) {
-  if (!proposal || shownApprovals.has(proposal.id)) return;
+  if (!proposal || shownApprovals.has(proposal.id) || approvalHold > 0) return;
+  const owner = (state.cloud?.connections || []).find((c) => c.id === proposal.connection_id);
+  if (owner?.autotrade_mode === 'full' && proposal.source !== 'manual') return;
   shownApprovals.add(proposal.id);
   approvalQueue.push(proposal);
   drainApprovals();
@@ -2898,6 +2946,10 @@ function drainApprovals() {
       refreshApprovals();
       setTimeout(drainApprovals, 400);
     } catch (error) {
+      if (/already been handled/i.test(String(error.message || error))) {
+        wrap.remove(); approvalOpen = false; refreshApprovals(); setTimeout(drainApprovals, 250);
+        return;
+      }
       status.dataset.tone = 'down';
       status.textContent = String(error.message || error).slice(0, 200);
       btn.disabled = false;
@@ -2955,6 +3007,17 @@ function paintEngineStatus() {
   if (el) el.innerHTML = engineStatusHtml();
 }
 
+/** Full-automation accounts never wait on a human, so leftover pending rows are dropped. */
+function sweepStale() {
+  if (approvalHold > 0) return;
+  for (const p of cloud.pendingProposals()) {
+    const owner = (state.cloud?.connections || []).find((c) => c.id === p.connection_id);
+    if (owner?.autotrade_mode === 'full' && p.source !== 'manual' && Date.now() - new Date(p.created_at).getTime() > 2 * 60 * 1000) {
+      cloud.deleteProposal(p.id).catch(() => {});
+    }
+  }
+}
+
 function scheduleAutotrade() {
   if (!state.cloud?.signedIn) {
     stopEngineClock();
@@ -2962,6 +3025,7 @@ function scheduleAutotrade() {
   }
   // Anything still waiting from an earlier session is offered straight away.
   cloud.pendingProposals().forEach(showApprovalPopup);
+  sweepStale();
   if (engineWorker || state.autotradeTimer) return;
   setTimeout(runAutotrade, 2000);
   startEngineClock();
@@ -3036,12 +3100,11 @@ async function runAutotrade() {
         const review = reviewTradePlan(plan);
         if (review.decision !== 'approve') { why(review.reason); continue; }
         let created;
-        try { created = await cloud.createProposal({ ...plan, ai_review: review }); } catch (error) { why(String(error.message || error).slice(0, 100)); continue; }
+        try { created = await holdApprovals(() => cloud.createProposal({ ...plan, source: 'engine', ai_review: review })); } catch (error) { why(String(error.message || error).slice(0, 100)); continue; }
         if (!created?.id) continue;
         if (plan.side === 'buy' && Number.isFinite(budget)) budget -= plan.quantity * (stock(plan.symbol)?.price || 0);
         placed += 1;
         acted += 1;
-        if (placed >= 8) break;
         if (connection.autotrade_mode === 'full') {
           tradeStamps.push(Date.now());
           try {
@@ -3054,6 +3117,7 @@ async function runAutotrade() {
         } else {
           showApprovalPopup({ ...plan, ...created, ai_review: review });
         }
+        if (placed >= 8) break;
       }
     }
     if (acted) info.note += ` Acted on ${acted}.`;
@@ -5310,3 +5374,5 @@ function bindChrome() {
 
 bindChrome();
 boot();
+
+if (new URLSearchParams(location.search).has('debug')) window.finanxDebug = { state, cloud, openTradeTicket, openTradeNotice };

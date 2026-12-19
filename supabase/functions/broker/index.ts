@@ -496,7 +496,8 @@ async function executeT212(connection: any, credentials: Credentials, proposal: 
   const kind = ['market', 'limit', 'stop', 'stop_limit'].includes(proposal.order_type) ? proposal.order_type : 'market';
   const validity = proposal.time_in_force === 'gtc' ? 'GOOD_TILL_CANCEL' : 'DAY';
   const body: Record<string, unknown> = { ticker, quantity: round(signed, 6) };
-  if (kind !== 'market') body.timeValidity = validity;
+  if (kind === 'market') body.extendedHours = true;
+  else body.timeValidity = validity;
   if (kind === 'limit' || kind === 'stop_limit') {
     if (!number(proposal.limit_price)) throw new Error('A limit price is required for this order type');
     body.limitPrice = round(number(proposal.limit_price)!, 4);
