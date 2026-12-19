@@ -25,5 +25,5 @@ export const ZAI_MODEL = 'glm-4.7-flash';
   public and every table is protected by row level security. Broker secrets
   stay in the Supabase Edge Function and never enter this bundle.
 */
-export const SUPABASE_URL = '';
-export const SUPABASE_KEY = '';
+export const SUPABASE_URL = 'https://szhlznktnifbplctblwk.supabase.co';
+export const SUPABASE_KEY = 'sb_publishable_scjXRsj8qBWzHctPuSCj2A_WCmQMRyQ';
