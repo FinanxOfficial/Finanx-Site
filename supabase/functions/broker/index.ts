@@ -430,15 +430,27 @@ async function executeAlpaca(connection: any, credentials: Credentials, proposal
   const headers = alpacaHeaders(credentials);
   const qty = Number(proposal.quantity);
   const side = proposal.side === 'sell' ? 'sell' : 'buy';
+  const kind = ['market', 'limit', 'stop', 'stop_limit'].includes(proposal.order_type) ? proposal.order_type : 'market';
   const order: Record<string, unknown> = {
     symbol: proposal.symbol,
     qty: String(round(qty, 6)),
     side,
-    type: 'market',
-    time_in_force: 'day',
+    type: kind,
+    time_in_force: proposal.time_in_force === 'gtc' ? 'gtc' : 'day',
     client_order_id: `finanx-${proposal.id}`,
   };
-  const hasStop = side === 'buy' && number(proposal.stop_price) && Number.isInteger(qty);
+  if (kind === 'limit' || kind === 'stop_limit') {
+    if (!number(proposal.limit_price)) throw new Error('A limit price is required for this order type');
+    order.limit_price = String(round(number(proposal.limit_price)!, 2));
+  }
+  if (kind === 'stop' || kind === 'stop_limit') {
+    if (!number(proposal.trigger_price)) throw new Error('A stop trigger price is required for this order type');
+    order.stop_price = String(round(number(proposal.trigger_price)!, 2));
+  }
+  // Brackets are only attached to market and limit entries; stop-style entries
+  // are sent plain and the protective stop is reported as not attached.
+  const bracketable = (kind === 'market' || kind === 'limit') && side === 'buy' && Number.isInteger(qty);
+  const hasStop = bracketable && number(proposal.stop_price);
   const wantsBracket = hasStop && number(proposal.take_profit);
   const wantsOto = hasStop && !wantsBracket;
   if (wantsBracket || wantsOto) {
@@ -446,15 +458,16 @@ async function executeAlpaca(connection: any, credentials: Credentials, proposal
     if (wantsBracket) order.take_profit = { limit_price: String(round(number(proposal.take_profit)!, 2)) };
     order.stop_loss = { stop_price: String(round(number(proposal.stop_price)!, 2)) };
   }
+  const unattached = side === 'buy' && number(proposal.stop_price) && !(wantsBracket || wantsOto)
+    ? 'Order submitted without an attached protective stop (only whole-share market or limit buys support one).'
+    : '';
   try {
     const result = await brokerFetch(`${alpacaBase(connection.environment)}/v2/orders`, {
       method: 'POST', headers, body: JSON.stringify(order),
     });
-    return { id: String(result?.id || ''), warning: (wantsBracket || wantsOto) ? '' : (side === 'buy' && number(proposal.stop_price) ? 'Fractional order submitted without an attached protective stop.' : '') };
+    return { id: String(result?.id || ''), warning: unattached };
   } catch (error) {
     if (!(wantsBracket || wantsOto)) throw error;
-    // Alpaca rejects brackets on some fractional or extended orders. The
-    // market entry still gets a clear audit trail rather than silently failing.
     delete order.order_class;
     delete order.take_profit;
     delete order.stop_loss;
@@ -480,10 +493,23 @@ async function executeT212(connection: any, credentials: Credentials, proposal: 
   const ticker = await resolveT212Ticker(connection, credentials, proposal.symbol);
   const qty = Number(proposal.quantity);
   const signed = proposal.side === 'sell' ? -Math.abs(qty) : Math.abs(qty);
-  const result = await brokerFetch(`${t212Base(connection.environment)}/equity/orders/market`, {
+  const kind = ['market', 'limit', 'stop', 'stop_limit'].includes(proposal.order_type) ? proposal.order_type : 'market';
+  const validity = proposal.time_in_force === 'gtc' ? 'GOOD_TILL_CANCEL' : 'DAY';
+  const body: Record<string, unknown> = { ticker, quantity: round(signed, 6) };
+  if (kind !== 'market') body.timeValidity = validity;
+  if (kind === 'limit' || kind === 'stop_limit') {
+    if (!number(proposal.limit_price)) throw new Error('A limit price is required for this order type');
+    body.limitPrice = round(number(proposal.limit_price)!, 4);
+  }
+  if (kind === 'stop' || kind === 'stop_limit') {
+    if (!number(proposal.trigger_price)) throw new Error('A stop trigger price is required for this order type');
+    body.stopPrice = round(number(proposal.trigger_price)!, 4);
+  }
+  const path = kind === 'market' ? 'market' : kind === 'limit' ? 'limit' : kind === 'stop' ? 'stop' : 'stop_limit';
+  const result = await brokerFetch(`${t212Base(connection.environment)}/equity/orders/${path}`, {
     method: 'POST',
     headers,
-    body: JSON.stringify({ ticker, quantity: round(signed, 6) }),
+    body: JSON.stringify(body),
   });
   let warning = '';
   if (proposal.side === 'buy' && number(proposal.stop_price)) {
@@ -491,10 +517,10 @@ async function executeT212(connection: any, credentials: Credentials, proposal: 
       await brokerFetch(`${t212Base(connection.environment)}/equity/orders/stop`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ ticker, quantity: round(-Math.abs(qty), 6), stopPrice: round(number(proposal.stop_price)!, 4) }),
+        body: JSON.stringify({ ticker, quantity: round(-Math.abs(qty), 6), stopPrice: round(number(proposal.stop_price)!, 4), timeValidity: 'GOOD_TILL_CANCEL' }),
       });
     } catch (error) {
-      warning = `Entry filled, but the protective stop was not accepted: ${String((error as Error).message || error).slice(0, 160)}`;
+      warning = `Entry accepted, but the protective stop was not: ${String((error as Error).message || error).slice(0, 160)}`;
     }
   }
   return { id: String(result?.id || ''), warning };

@@ -946,24 +946,15 @@ function stockCardHtml(s, { reason = '' } = {}) {
   const price = `<span class="num sc-price">$${fmtPrice(s.price)}</span>${deltaEl(s.changePct)}`;
 
   if (currentCardStyle() === 'compact') {
-    const forecast = a && target !== null
-      ? `<span class="sc-c-forecast">30 day <b class="num ${pctClass(move)}">$${fmtPrice(target)}</b> <span class="${pctClass(move)}">${fmtPct(move * 100, 1)}</span></span>`
-      : '<span class="skel skel-line sc-c-skel" aria-hidden="true"></span>';
-    const confidence = a && Number.isFinite(a.confidence)
-      ? `<span class="sc-c-conf">Confidence <b class="num">${Math.round(a.confidence)}%</b></span>`
+    const fc = a && target !== null
+      ? `<b class="num ${pctClass(move)}">${fmtPct(move * 100, 1)}</b>`
       : '<span class="skel skel-line sc-c-skel is-short" aria-hidden="true"></span>';
     return `<article class="stock-card is-compact" data-card="${esc(s.symbol)}" aria-busy="${a ? 'false' : 'true'}">
       <a class="sc-main sc-compact" href="#/stock/${esc(s.symbol)}">
-        <div class="sc-c-left">
-          <span class="sc-sym">${esc(s.symbol)}</span>
-          <span class="sc-name">${esc(s.name)}</span>
-          ${forecast}
-        </div>
-        <div class="sc-c-mid">${predictionChart(s, a)}</div>
-        <div class="sc-c-right">
-          ${price}
-          ${confidence}
-        </div>
+        <span class="sc-sym">${esc(s.symbol)}</span>
+        <span class="sc-c-spark">${predictionChart(s, a)}</span>
+        <span class="sc-c-fc"><small>30d</small>${fc}</span>
+        <span class="sc-c-px"><span class="num sc-price">$${fmtPrice(s.price)}</span>${deltaEl(s.changePct)}</span>
       </a>
     </article>`;
   }
@@ -1049,7 +1040,7 @@ const LISTS = {
   foryou: { title: 'For you', rows: forYouRows, reason: ({ s }) => (s.sector ? `${s.sector}` : '') },
 };
 
-function listBlock(id, level, title, kind, empty, layout = 'list') {
+function listBlock(id, level, title, kind, empty, layout = 'grid') {
   const def = LISTS[kind];
   const rows = def.rows();
   const shown = rows.slice(0, LIST_LIMIT);
@@ -1074,6 +1065,12 @@ function viewList() {
 /* Suggested actions                                                   */
 /* ------------------------------------------------------------------ */
 
+/** The user's own score and confidence floors tighten what counts as a suggestion. */
+function suggestionFloors() {
+  const c = cloud.tradingConnections().find((x) => x.status === 'connected');
+  return c ? riskOf(c) : null;
+}
+
 function currentSuggestions() {
   if (!state.index) return [];
   const brokerRows = state.cloud?.positions || [];
@@ -1084,6 +1081,7 @@ function currentSuggestions() {
     watch: [...state.watch],
     limit: 3,
     positionMap: positionsMap(brokerRows),
+    floors: suggestionFloors(),
   });
   state.tradePlans = new Map();
   const connections = cloud.tradingConnections().filter((c) => c.status === 'connected');
@@ -1128,6 +1126,7 @@ function suggestionsHtml() {
       <div class="sg-head">
         <a class="ticker-link sg-sym" href="#/stock/${esc(x.symbol)}">${esc(x.symbol)}</a>
         <span class="sg-label" data-tone="${x.tone}">${esc(x.label)}</span>
+        ${Number.isFinite(x.blend) ? `<span class="sg-blend" title="Blend of forecast, score, confidence and risk">Blend <b class="num">${x.blend}</b> · ${esc(x.risk)} risk</span>` : ''}
       </div>
       <p class="sg-text">${esc(x.text)}</p>
       ${plan ? `<p class="sg-plan">${plan.quantity} ${plan.quantity === 1 ? 'share' : 'shares'} at market${plan.side === 'buy' ? ` · stop $${fmtPrice(plan.stop_price)}` : ''} · 21-day horizon · ${Math.round(plan.confidence || 0)}% confidence</p>` : ''}
@@ -1446,6 +1445,13 @@ function backtestStatsHtml(a) {
 /* Views — Stock detail                                               */
 /* ------------------------------------------------------------------ */
 
+function tradeButtonsHtml(symbol) {
+  if (!state.cloud?.signedIn || !cloud.tradingConnections().some((c) => c.status === 'connected')) {
+    return `<a class="btn btn-sm" href="#/settings" title="Connect a broker with trading access">Trade</a>`;
+  }
+  return `<button class="btn btn-sm btn-primary stock-buy" type="button" data-trade="${esc(symbol)}" data-side="buy">Buy</button><button class="btn btn-sm stock-sell" type="button" data-trade="${esc(symbol)}" data-side="sell">Sell</button>`;
+}
+
 function viewStock() {
   const symbol = state.route.param;
   const s = stock(symbol);
@@ -1477,6 +1483,7 @@ function viewStock() {
         <p class="px">$${fmtPrice(s.price)}</p>
         <p class="sub">${deltaEl(s.changePct)} <span>${fmtSigned(s.change)} today</span></p>
         <div style="margin-top:var(--space-3);display:flex;gap:var(--space-2);justify-content:inherit;flex-wrap:wrap">
+          ${tradeButtonsHtml(symbol)}
           ${starButton(symbol)}
           <a class="btn btn-sm" href="https://finance.yahoo.com/quote/${encodeURIComponent(symbol)}" target="_blank" rel="noopener noreferrer">Yahoo ↗</a>
         </div>
@@ -1680,7 +1687,8 @@ function peersHtml(symbol, sector) {
 
 function portfolioPositionRows(connectionId) {
   const rows = cloud.positionsFor(connectionId);
-  if (!rows.length) return '<tr><td colspan="6"><div class="table-empty">No open positions reported by this broker yet.</div></td></tr>';
+  const canTrade = (state.cloud?.connections || []).some((c) => c.id === connectionId && c.status === 'connected' && (c.scopes || []).includes('trade'));
+  if (!rows.length) return '<tr><td colspan="7"><div class="table-empty">No open positions reported by this broker yet.</div></td></tr>';
   return rows.map((p) => {
     const s = stock(p.symbol);
     const qty = Number(p.quantity);
@@ -1696,6 +1704,7 @@ function portfolioPositionRows(connectionId) {
       <td class="mono" data-label="Price">${price !== null ? moneyOf(price, p.currency) : '—'}</td>
       <td class="mono" data-label="Value">${value !== null ? moneyOf(value, p.currency) : '—'}</td>
       <td class="mono ${pl > 0 ? 'up' : pl < 0 ? 'down' : ''}" data-label="P / L">${pl !== null ? `${pl > 0 ? '+' : ''}${moneyOf(pl, p.currency)}` : '—'}${plPct !== null ? `<span class="flat"> ${fmtPct(plPct * 100, 1)}</span>` : ''}</td>
+      <td class="pf-trade-cell">${canTrade ? `<span class="pf-trade"><button class="btn btn-sm pf-buy" type="button" data-trade="${esc(p.symbol)}" data-side="buy" data-connection="${esc(connectionId)}">Buy</button><button class="btn btn-sm pf-sell" type="button" data-trade="${esc(p.symbol)}" data-side="sell" data-connection="${esc(connectionId)}">Sell</button></span>` : ''}</td>
     </tr>`;
   }).join('');
 }
@@ -1778,7 +1787,7 @@ function portfolioAccountHtml(connection) {
     </dl>` : '<p class="muted-line" style="margin-top:var(--space-4)">Cash and account value are not shared with Finanx. Reconnect this broker with read access to money if you want them here.</p>'}
     <div class="table-wrap" style="margin-top:var(--space-4)">
       <table class="data-table data-table-compact portfolio-positions" aria-label="${esc(def.short)} positions">
-        <thead><tr><th scope="col">Holding</th><th scope="col">Shares</th><th scope="col">Avg cost</th><th scope="col">Price</th><th scope="col">Value</th><th scope="col">P / L</th></tr></thead>
+        <thead><tr><th scope="col">Holding</th><th scope="col">Shares</th><th scope="col">Avg cost</th><th scope="col">Price</th><th scope="col">Value</th><th scope="col">P / L</th><th scope="col" class="pf-trade-head"><span class="sr-only">Trade</span></th></tr></thead>
         <tbody>${portfolioPositionRows(connection.id)}</tbody>
       </table>
     </div>
@@ -2568,6 +2577,214 @@ function reviewTradePlan(plan) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Order ticket                                                       */
+/* ------------------------------------------------------------------ */
+
+const ORDER_TYPES = [
+  ['market', 'Market', 'Fills at the next available price.'],
+  ['limit', 'Limit', 'Fills only at your price or better.'],
+  ['stop', 'Stop', 'Becomes a market order once the trigger price trades.'],
+  ['stop_limit', 'Stop limit', 'Becomes a limit order once the trigger price trades.'],
+];
+
+/**
+ * Full order ticket: side, shares, order type, prices, protective stop,
+ * time in force and a final confirm that sends the order to the broker.
+ */
+function openTradeTicket({ symbol, side = 'buy', quantity = null, connectionId = null, orderType = 'market', limitPrice = null, source = 'manual' } = {}) {
+  const s = stock(String(symbol || '').toUpperCase());
+  if (!s) { toast('That ticker is not in the scored universe', 'down'); return; }
+  if (!state.cloud?.signedIn) { toast('Sign in and connect a broker with trading access first'); location.hash = '#/settings'; return; }
+  const connections = cloud.tradingConnections().filter((c) => c.status === 'connected');
+  if (!connections.length) { toast('Connect a broker with trading access in Settings first'); location.hash = '#/settings'; return; }
+  document.querySelector('.sheet-backdrop')?.remove();
+
+  const form = {
+    connectionId: connections.find((c) => c.id === connectionId)?.id || connections[0].id,
+    side: side === 'sell' ? 'sell' : 'buy',
+    quantity: quantity ? String(quantity) : '',
+    orderType,
+    limit: limitPrice ? String(limitPrice) : '',
+    trigger: '',
+    tif: 'day',
+    stop: '',
+    take: '',
+  };
+  const wrap = document.createElement('div');
+  wrap.className = 'sheet-backdrop trade-popup';
+  document.body.appendChild(wrap);
+  const close = () => wrap.remove();
+  wrap.addEventListener('click', (e) => { if (e.target === wrap) close(); });
+
+  const conn = () => connections.find((c) => c.id === form.connectionId);
+  const held = () => Number(brokerPositionFor(state.cloud?.positions || [], form.connectionId, s.symbol)?.quantity) || 0;
+  const num = (v) => { const n = Number(v); return Number.isFinite(n) && v !== '' ? n : null; };
+  const refPrice = () => (form.orderType === 'limit' || form.orderType === 'stop_limit') && num(form.limit) ? num(form.limit)
+    : form.orderType === 'stop' && num(form.trigger) ? num(form.trigger) : s.price;
+
+  const problems = () => {
+    const out = [];
+    const q = num(form.quantity);
+    const c = conn();
+    const account = accountOf(c);
+    if (!q || q <= 0) out.push('Enter how many shares.');
+    if (form.orderType !== 'market' && form.orderType !== 'stop' && !(num(form.limit) > 0)) out.push('Enter a limit price.');
+    if ((form.orderType === 'stop' || form.orderType === 'stop_limit') && !(num(form.trigger) > 0)) out.push('Enter the stop trigger price.');
+    if (form.side === 'sell' && q && q > held() + 1e-6) out.push(`You hold ${+held().toFixed(4)} shares.`);
+    if (form.side === 'buy' && q && Number.isFinite(account.buyingPower) && q * refPrice() > account.buyingPower * 1.001 && account.currency === 'USD') out.push('That is more than your buying power.');
+    if (form.side === 'buy' && num(form.stop) !== null && num(form.stop) >= refPrice()) out.push('Stop loss must be below the entry price.');
+    if (form.side === 'buy' && num(form.take) !== null && num(form.take) <= refPrice()) out.push('Take profit must be above the entry price.');
+    return out;
+  };
+
+  const draw = () => {
+    const c = conn();
+    const account = accountOf(c);
+    const q = num(form.quantity) || 0;
+    const value = q * refPrice();
+    const type = ORDER_TYPES.find(([id]) => id === form.orderType);
+    const issues = problems();
+    const plan = q > 0 ? {
+      connection_id: form.connectionId, symbol: s.symbol, side: form.side, quantity: q,
+      stop_price: num(form.stop), forecast21: analysis(s.symbol)?.exp21 ?? null,
+      confidence: analysis(s.symbol)?.confidence ?? null, score: analysis(s.symbol)?.score ?? null, sector: s.sector || null,
+    } : null;
+    const review = plan && !issues.length ? reviewTrade(plan, {
+      stock: s, analysis: analysis(s.symbol), connection: c,
+      positions: cloud.positionsFor(form.connectionId).map((p) => ({ ...p, sector: p.sector || stock(p.symbol)?.sector || null })),
+      tone: newsTone(s.symbol, s.name), tradesToday: 0,
+    }) : null;
+    const lastFocus = wrap.querySelector(':focus')?.dataset?.f;
+    wrap.innerHTML = `<div class="sheet sheet-wide ticket" role="dialog" aria-modal="true" aria-label="Order ticket ${esc(s.symbol)}">
+      <div class="trade-pop-head" data-tone="${form.side === 'buy' ? 'up' : 'down'}">
+        <span class="trade-pop-kicker">${esc(source === 'assistant' ? 'Assistant order · needs your confirmation' : 'Order ticket')}</span>
+        <h3>${esc(s.symbol)} <span class="ticket-px">$${fmtPrice(s.price)}</span></h3>
+        <p class="muted-line">${esc(s.name)}${held() ? ` · you hold ${+held().toFixed(4)}` : ''}</p>
+      </div>
+      <div class="segmented ticket-side" role="group" aria-label="Side">
+        <button type="button" data-side="buy" aria-pressed="${form.side === 'buy'}">Buy</button>
+        <button type="button" data-side="sell" aria-pressed="${form.side === 'sell'}">Sell</button>
+      </div>
+      <div class="field-row">
+        ${connections.length > 1 ? `<label class="field"><span>Account</span><select class="select" data-f="connectionId">${connections.map((x) => `<option value="${esc(x.id)}" ${x.id === form.connectionId ? 'selected' : ''}>${esc(x.label)} · ${esc(x.environment === 'paper' ? 'paper' : 'live')}</option>`).join('')}</select></label>` : ''}
+        <label class="field"><span>Shares</span><input class="input" data-f="quantity" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${esc(form.quantity)}" /></label>
+        <label class="field"><span>Order type</span><select class="select" data-f="orderType">${ORDER_TYPES.map(([id, label]) => `<option value="${id}" ${id === form.orderType ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+        <label class="field"><span>Time in force</span><select class="select" data-f="tif"><option value="day" ${form.tif === 'day' ? 'selected' : ''}>Day</option><option value="gtc" ${form.tif === 'gtc' ? 'selected' : ''}>Good till cancelled</option></select></label>
+      </div>
+      <p class="fine-print ticket-hint">${esc(type?.[2] || '')}</p>
+      <div class="field-row">
+        ${form.orderType === 'limit' || form.orderType === 'stop_limit' ? `<label class="field"><span>Limit price</span><input class="input" data-f="limit" type="number" inputmode="decimal" min="0" step="any" placeholder="${fmtPrice(s.price)}" value="${esc(form.limit)}" /></label>` : ''}
+        ${form.orderType === 'stop' || form.orderType === 'stop_limit' ? `<label class="field"><span>Stop trigger</span><input class="input" data-f="trigger" type="number" inputmode="decimal" min="0" step="any" placeholder="${fmtPrice(s.price)}" value="${esc(form.trigger)}" /></label>` : ''}
+        ${form.side === 'buy' ? `<label class="field"><span>Stop loss (optional)</span><input class="input" data-f="stop" type="number" inputmode="decimal" min="0" step="any" placeholder="${fmtPrice(s.price * (1 - riskOf(c).stopLossPct / 100))}" value="${esc(form.stop)}" /></label>
+        <label class="field"><span>Take profit (optional)</span><input class="input" data-f="take" type="number" inputmode="decimal" min="0" step="any" placeholder="${fmtPrice(s.price * 1.1)}" value="${esc(form.take)}" /></label>` : ''}
+      </div>
+      <div class="ticket-quick">
+        ${form.side === 'sell' && held() ? [25, 50, 100].map((p) => `<button class="btn btn-sm" type="button" data-pct="${p}">${p === 100 ? 'All' : `${p}%`}</button>`).join('') : ''}
+        ${form.side === 'buy' && Number.isFinite(account.buyingPower) && account.currency === 'USD' ? [10, 25, 50].map((p) => `<button class="btn btn-sm" type="button" data-pct="${p}">${p}% of cash</button>`).join('') : ''}
+      </div>
+      <div class="plan-grid">
+        <div><span>Estimated value</span><strong class="num">${q ? `$${fmtPrice(value)}` : '—'}</strong></div>
+        <div><span>Buying power</span><strong class="num">${moneyOf(account.buyingPower, account.currency)}</strong></div>
+        <div><span>Order</span><strong>${esc(type?.[1] || '')} · ${esc(form.tif === 'gtc' ? 'GTC' : 'Day')}</strong></div>
+        <div><span>Account</span><strong>${esc(c.label)}</strong></div>
+      </div>
+      ${review ? `<p class="approval-review" data-tone="${review.decision === 'approve' ? 'up' : 'down'}">Risk check · ${review.decision === 'approve' ? 'looks fine' : 'caution'} · ${esc(review.reason)}</p>` : ''}
+      ${issues.length ? `<p class="approval-review" data-tone="down">${esc(issues[0])}</p>` : ''}
+      <p class="asst-test-result" data-status role="status" aria-live="polite"></p>
+      <div class="sheet-actions">
+        <button class="btn" type="button" data-cancel>Cancel</button>
+        <button class="btn btn-primary ticket-send" type="button" data-send ${issues.length ? 'disabled' : ''} ${form.side === 'sell' ? 'data-tone="down"' : ''}>${esc(form.side === 'buy' ? 'Buy' : 'Sell')} ${q ? esc(String(+q.toFixed(4))) : ''} ${esc(s.symbol)} · send to ${esc(c.label)}</button>
+      </div>
+    </div>`;
+    if (lastFocus) {
+      const el = wrap.querySelector(`[data-f="${lastFocus}"]`);
+      if (el) { el.focus(); try { const n = el.value.length; el.setSelectionRange(n, n); } catch { /* number inputs have no selection */ } }
+    }
+  };
+
+  wrap.addEventListener('input', (e) => {
+    const f = e.target.dataset?.f;
+    if (!f || e.target.tagName === 'SELECT') return;
+    form[f] = e.target.value;
+    // Only the derived parts need repainting while typing.
+    const keep = e.target;
+    draw();
+    const el = wrap.querySelector(`[data-f="${f}"]`);
+    if (el && el !== keep) { el.focus(); try { el.setSelectionRange(el.value.length, el.value.length); } catch { /* number input */ } }
+  });
+  wrap.addEventListener('change', (e) => {
+    const f = e.target.dataset?.f;
+    if (f && e.target.tagName === 'SELECT') { form[f] = e.target.value; draw(); }
+  });
+  wrap.addEventListener('click', async (e) => {
+    const sideBtn = e.target.closest('[data-side]');
+    if (sideBtn) { form.side = sideBtn.dataset.side; draw(); return; }
+    const pctBtn = e.target.closest('[data-pct]');
+    if (pctBtn) {
+      const p = Number(pctBtn.dataset.pct) / 100;
+      if (form.side === 'sell') form.quantity = String(Math.floor(held() * p * 10000) / 10000);
+      else form.quantity = String(Math.floor((accountOf(conn()).buyingPower * p / refPrice()) * 10000) / 10000);
+      draw();
+      return;
+    }
+    if (e.target.closest('[data-cancel]')) { close(); return; }
+    const send = e.target.closest('[data-send]');
+    if (!send) return;
+    const status = wrap.querySelector('[data-status]');
+    const issues = problems();
+    if (issues.length) { status.dataset.tone = 'down'; status.textContent = issues[0]; return; }
+    send.disabled = true;
+    status.dataset.tone = '';
+    status.textContent = 'Sending order…';
+    const q = num(form.quantity);
+    const a = analysis(s.symbol);
+    const typeLabel = ORDER_TYPES.find(([id]) => id === form.orderType)?.[1];
+    const proposal = {
+      connection_id: form.connectionId, symbol: s.symbol, side: form.side, quantity: q,
+      order_type: form.orderType,
+      limit_price: form.orderType === 'limit' || form.orderType === 'stop_limit' ? num(form.limit) : null,
+      trigger_price: form.orderType === 'stop' || form.orderType === 'stop_limit' ? num(form.trigger) : null,
+      stop_price: form.side === 'buy' ? num(form.stop) : null,
+      take_profit: form.side === 'buy' ? num(form.take) : null,
+      time_in_force: form.tif, source,
+      time_horizon: 21,
+      confidence: Number.isFinite(a?.confidence) ? a.confidence : null,
+      score: Number.isFinite(a?.score) ? a.score : null,
+      forecast21: Number.isFinite(a?.exp21) ? a.exp21 : null,
+      sector: s.sector || null,
+      label: `${form.side === 'buy' ? 'Buy' : 'Sell'} (${typeLabel})`,
+      rationale: `${source === 'assistant' ? 'Placed from the assistant' : 'Placed by hand'}: ${form.side} ${q} ${s.symbol}, ${typeLabel?.toLowerCase()} order, ${form.tif === 'gtc' ? 'good till cancelled' : 'day'}.`,
+    };
+    try {
+      const created = await cloud.createProposal(proposal);
+      try {
+        const result = await cloud.executeProposal(created.id);
+        close();
+        openTradeNotice({ ...proposal, ...created }, { title: 'Order sent' });
+        if (result?.warning) toast(String(result.warning).slice(0, 160));
+        if (state.route.name === 'portfolio') setTimeout(() => cloud.syncAllBrokers().then(() => state.route.name === 'portfolio' && render()).catch(() => {}), 4000);
+      } catch (error) {
+        try { await cloud.deleteProposal(created.id); } catch { /* may already be marked failed */ }
+        throw error;
+      }
+    } catch (error) {
+      status.dataset.tone = 'down';
+      status.textContent = String(error.message || error).slice(0, 220);
+      send.disabled = false;
+    }
+  });
+  draw();
+  wrap.querySelector('[data-f="quantity"]')?.focus();
+}
+
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-trade]');
+  if (!btn) return;
+  e.preventDefault();
+  openTradeTicket({ symbol: btn.dataset.trade, side: btn.dataset.side || 'buy', connectionId: btn.dataset.connection || null, quantity: btn.dataset.qty || null });
+});
+
+/* ------------------------------------------------------------------ */
 /* Trade pop-ups                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -2603,12 +2820,12 @@ function tradeFacts(p) {
 }
 
 /** Shown after the engine has placed an order on its own. */
-function openTradeNotice(p, { ok = true, message = '' } = {}) {
+function openTradeNotice(p, { ok = true, message = '', title = '' } = {}) {
   const wrap = document.createElement('div');
   wrap.className = 'sheet-backdrop trade-popup';
   wrap.innerHTML = `<div class="sheet confirm-sheet" role="dialog" aria-modal="true" aria-label="Trade ${ok ? 'placed' : 'failed'}">
     <div class="trade-pop-head" data-tone="${ok ? (p.side === 'buy' ? 'up' : 'down') : 'down'}">
-      <span class="trade-pop-kicker">${ok ? 'Order placed automatically' : 'Automated order failed'}</span>
+      <span class="trade-pop-kicker">${ok ? (title || 'Order placed automatically') : 'Automated order failed'}</span>
       <h3>${esc(p.side === 'buy' ? 'Bought' : 'Sold')} ${esc(String(+Number(p.quantity).toFixed(4)))} ${esc(p.symbol)}</h3>
     </div>
     ${ok ? tradeFacts(p) : ''}
@@ -2781,8 +2998,10 @@ async function runAutotrade() {
       analysisOf: analysis,
       newsItems: newsItems(),
       watch: [...state.watch],
-      limit: 40,
+      limit: 60,
       positionMap: positionsMap(positions),
+      active: true,
+      floors: riskOf(connections[0]),
     });
     info.note = rows.length
       ? `${rows.length} candidate${rows.length === 1 ? '' : 's'} this pass.`
@@ -2800,9 +3019,11 @@ async function runAutotrade() {
         if (used >= Number(risk.maxDailyTrades)) { info.note += ' Daily trade limit reached.'; break; }
         const why = (reason) => info.rejected.push({ symbol: suggestion.symbol, reason });
         if (declinedRecently(suggestion.symbol, connection.id)) { why('Declined by you in the last 24 hours.'); continue; }
+        const wantSide = ['buy', 'add'].includes(suggestion.action) ? 'buy' : 'sell';
         if ((state.cloud?.proposals || []).some((p) => p.symbol === suggestion.symbol
           && p.connection_id === connection.id
-          && Date.now() - new Date(p.created_at).getTime() < 24 * 60 * 60 * 1000)) { why('Already traded or proposed today.'); continue; }
+          && p.side === wantSide
+          && Date.now() - new Date(p.created_at).getTime() < 3 * 60 * 60 * 1000)) { why('Same order handled in the last 3 hours.'); continue; }
         const plan = buildTradePlan({
           suggestion,
           stock: stock(suggestion.symbol),
@@ -2820,6 +3041,7 @@ async function runAutotrade() {
         if (plan.side === 'buy' && Number.isFinite(budget)) budget -= plan.quantity * (stock(plan.symbol)?.price || 0);
         placed += 1;
         acted += 1;
+        if (placed >= 8) break;
         if (connection.autotrade_mode === 'full') {
           tradeStamps.push(Date.now());
           try {
@@ -3007,7 +3229,7 @@ function assistantSettingsHtml() {
           </span>
         </label>
         ${toggleRow('briefing', 'Write the daily brief with the model', 'Needs the market snapshot to be shared. Otherwise the brief is built on device.', prefs.briefing)}
-        ${toggleRow('actions', 'Let the assistant change app settings', 'Short commands like “dark mode” or “pause scan” run in the app.', prefs.actions)}
+        ${toggleRow('actions', 'Let the assistant change settings and open order tickets (“buy 5 AAPL”, confirmed by you)', 'Short commands like “dark mode” or “pause scan” run in the app.', prefs.actions)}
         ${toggleRow('saveHistory', 'Save conversations on this device', 'Off keeps chats in memory only and removes saved ones.', prefs.saveHistory)}
         <div class="asst-actions">
           <button class="btn btn-sm" id="asst-clear-chats" type="button">Delete all conversations</button>
@@ -4284,7 +4506,7 @@ function chatSystemPrompt(cachedRows = []) {
     'Reply in markdown. Answer as fully as the question needs: be complete and specific, but never pad. Always write a ticker with a dollar sign, like **$NVDA**, on first mention, and use it for every company you name so the app can link each one to its page.',
     'Be direct about uncertainty.',
     prefs.actions
-      ? 'Never claim a setting changed unless the app reports it.'
+      ? 'Never claim a setting changed unless the app reports it. You can open an order ticket when the user writes a short command such as "buy 5 AAPL" or "sell 10 TSLA at 250"; the user must review and confirm every order, and you must never say an order was sent.'
       : 'You cannot change app settings; if asked, tell the user to use Settings.',
     '',
   ];
@@ -4357,6 +4579,20 @@ async function applyLocalIntent(text) {
     const list = currentSuggestions();
     if (!list.length) return 'No suggested actions meet the app threshold right now.';
     return [`Here are the current suggested actions:`, '', ...list.map((x) => `- **$${x.symbol}** · ${x.label} — ${x.text}`), '', 'These come from the live rankings and your recorded positions.'].join('\n');
+  }
+
+  const trade = clean.match(/^(?:please\s+)?(buy|sell|purchase|short)\s+(?:(\d+(?:\.\d+)?)\s*(?:shares?\s*(?:of\s*)?)?|\$(\d+(?:\.\d+)?)\s*(?:worth\s*)?(?:of\s*)?)?\$?([A-Za-z]{1,5})(?:\s+(?:at|@)\s+\$?(\d+(?:\.\d+)?))?\s*$/i);
+  if (trade) {
+    const sym = trade[4].toUpperCase();
+    const sideWord = trade[1].toLowerCase() === 'sell' || trade[1].toLowerCase() === 'short' ? 'sell' : 'buy';
+    const s = stock(sym);
+    if (!s) return `I could not find **${sym}** in the scored universe, so I did not open an order.`;
+    if (!state.cloud?.signedIn || !cloud.tradingConnections().some((c) => c.status === 'connected')) {
+      return 'To place orders from here, sign in and connect a broker with trading access in [Settings](#/settings). Nothing was sent.';
+    }
+    const qty = trade[2] ? Number(trade[2]) : trade[3] ? Math.floor((Number(trade[3]) / s.price) * 10000) / 10000 : null;
+    setTimeout(() => openTradeTicket({ symbol: sym, side: sideWord, quantity: qty, orderType: trade[5] ? 'limit' : 'market', limitPrice: trade[5] || null, source: 'assistant' }), 250);
+    return `I opened an order ticket to **${sideWord} ${qty ? `${qty} ` : ''}${sym}**${trade[5] ? ` at $${trade[5]}` : ''}. Nothing is sent until you review it and press the confirm button.`;
   }
 
   const themeMatch = lower.match(/\b(light|dark)\b/);
@@ -4489,7 +4725,7 @@ async function requestReply(session) {
 
   const lastUser = [...session.messages].reverse().find((m) => m.role === 'user');
   const intent = lastUser
-    ? await timed('Checked for an app action', 'theme, scan, watchlist', async () => applyLocalIntent(lastUser.content))
+    ? await timed('Checked for an app action', 'theme, scan, watchlist, trades', async () => applyLocalIntent(lastUser.content))
     : null;
 
   if (intent) {

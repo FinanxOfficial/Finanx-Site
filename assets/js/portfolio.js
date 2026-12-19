@@ -167,7 +167,37 @@ function peakInfo(a, price) {
  * Turn the forecast, the position and the news tone into plain actions.
  * Several can be returned and a sell can be a fraction of the shares.
  */
-export function suggestActions({ stocks, analysisOf, newsItems, watch, limit = 3, positionMap = null }) {
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+/**
+ * One 0-100 rating that blends the news-tilted forecast, the model score,
+ * risk-adjusted strength, confidence and a volatility penalty. Higher is a
+ * better risk-adjusted setup; the label names the volatility bucket.
+ */
+export function blendRating(a, move) {
+  const conf = Number.isFinite(a.confidence) ? a.confidence : 50;
+  const z = Number.isFinite(a.z) ? a.z : 0;
+  const vol = Number.isFinite(a.indicators?.volatility) ? a.indicators.volatility : 0.4;
+  const parts = 0.40 * clamp(move / 0.10, -1, 1)
+    + 0.30 * clamp((a.score - 50) / 50, -1, 1)
+    + 0.15 * clamp(z / 2, -1, 1)
+    + 0.15 * clamp((conf - 50) / 50, -1, 1);
+  const penalty = clamp((vol - 0.35) / 0.8, 0, 1);
+  const blend = Math.round(clamp(50 + 50 * parts - 12 * penalty, 0, 100));
+  const risk = vol < 0.3 ? 'Low' : vol < 0.55 ? 'Medium' : 'High';
+  return { blend, risk, vol };
+}
+
+export function suggestActions({ stocks, analysisOf, newsItems, watch, limit = 3, positionMap = null, active = false, floors = null }) {
+  // Engine passes use a wider net. The user's own score and confidence floors
+  // (when supplied) only tighten the screen, never loosen it.
+  const bar = active
+    ? { blend: 55, move: 0.018, z: 0.35, conf: 48, score: 55 }
+    : { blend: 62, move: 0.03, z: 0.6, conf: 55, score: 62 };
+  if (floors) {
+    if (Number.isFinite(floors.minScore)) bar.score = Math.max(bar.score, active ? floors.minScore - 10 : floors.minScore - 6);
+    if (Number.isFinite(floors.minConfidence)) bar.conf = Math.max(bar.conf, active ? floors.minConfidence - 10 : floors.minConfidence - 5);
+  }
   // With a broker connected the caller supplies real positions. Without one
   // the list is buy-only, because the app no longer records pretend holdings.
   const held = positionMap instanceof Map ? positionMap : positions();
@@ -188,14 +218,16 @@ export function suggestActions({ stocks, analysisOf, newsItems, watch, limit = 3
     const z = Number.isFinite(a.z) ? a.z : 0;
     const sellSignal = /sell/.test(a.signal || '');
     const news = sent.n && sent.score > 0.15 ? ' Recent headlines lean positive.' : sent.n && sent.score < -0.15 ? ' Recent headlines lean negative.' : '';
-    const view = `30-day forecast ${pct(move)}, score ${Math.round(a.score)}, confidence ${Math.round(conf)}%.`;
+    const { blend, risk, vol } = blendRating(a, move);
+    const view = `Blend ${blend}: 30-day forecast ${pct(move)}, score ${Math.round(a.score)}, confidence ${Math.round(conf)}%, ${risk.toLowerCase()} risk.`;
+    const extra = { blend, risk, volatility: vol, move };
 
     if (!owned) {
       /* Only a clean, well-supported setup earns a suggestion. A soft week is
          not a reason to tell someone to wait, so it is left out entirely. */
       const softEntry = Number.isFinite(a.exp5) && a.exp5 < -0.02;
-      if (move >= 0.035 && z >= 0.7 && conf >= 55 && a.score >= 65 && !sellSignal && !softEntry) {
-        out.push({ symbol, action: 'buy', label: 'Buy', tone: 'up', priority: 60 + move * 150 + (conf - 45) / 5,
+      if (move >= bar.move && z >= bar.z && conf >= bar.conf && a.score >= bar.score && blend >= bar.blend && !sellSignal && !softEntry) {
+        out.push({ ...extra, symbol, action: 'buy', label: 'Buy', tone: 'up', priority: blend + move * 100,
           text: `${view} Risk-adjusted strength is ${z.toFixed(1)}.${news}` });
       }
       return;
@@ -206,15 +238,15 @@ export function suggestActions({ stocks, analysisOf, newsItems, watch, limit = 3
     const since = cost ? `Bought near ${usd(cost)}, now ${usd(price)} (${pct(pl)}).` : `Now ${usd(price)}.`;
     const peaked = peak && peak.day <= 5 && peak.gain < 0.012 && peak.fadeAfter < -0.004;
 
-    if (move <= -0.035 || (move < -0.018 && sellSignal)) {
-      out.push({ symbol, action: 'sell', label: 'Sell all', fraction: 1, tone: 'down', priority: 90 + Math.abs(move) * 100,
+    if (move <= -0.035 || (move < -0.018 && sellSignal) || (blend <= 36 && move < 0)) {
+      out.push({ ...extra, symbol, action: 'sell', label: 'Sell all', fraction: 1, tone: 'down', priority: 90 + Math.abs(move) * 100,
         text: `${since} ${view} The model expects further weakness.${news}` });
     } else if (pl !== null && pl > 0.03 && peaked) {
       const fraction = move < -0.01 ? 0.75 : 0.5;
-      out.push({ symbol, action: 'trim', label: `Sell ${Math.round(fraction * 100)}%`, fraction, tone: 'down', priority: 80,
+      out.push({ ...extra, symbol, action: 'trim', label: `Sell ${Math.round(fraction * 100)}%`, fraction, tone: 'down', priority: 80,
         text: `${since} ${view} The forecast flattens${peak ? ` about ${peak.day} days out` : ''}, so locking in part of the gain fits.${news}` });
-    } else if (pl !== null && pl < -0.06 && move >= 0.025 && a.score >= 62 && conf >= 50 && !sellSignal) {
-      out.push({ symbol, action: 'add', label: 'Buy more', fraction: 0.25, tone: 'up', priority: 65 + move * 100,
+    } else if (((pl !== null && pl < -0.06) || (active && blend >= bar.blend + 8)) && move >= bar.move && a.score >= bar.score && conf >= bar.conf && blend >= bar.blend && !sellSignal) {
+      out.push({ ...extra, symbol, action: 'add', label: 'Buy more', fraction: 0.25, tone: 'up', priority: 65 + move * 100,
         text: `${since} ${view} The forecast still points up, so adding about a quarter more lowers your average price.${news}` });
     }
   };
@@ -224,7 +256,7 @@ export function suggestActions({ stocks, analysisOf, newsItems, watch, limit = 3
   const pool = [...(watch || [])];
   for (const s of stocks) {
     const a = analysisOf(s.symbol);
-    if (a && Number.isFinite(a.exp21) && a.exp21 > 0.03 && a.score >= 65) pool.push(s.symbol);
+    if (a && Number.isFinite(a.exp21) && a.exp21 > (active ? 0.015 : 0.03) && a.score >= (active ? 55 : 65)) pool.push(s.symbol);
   }
   for (const sym of pool) {
     if (seen.has(sym)) continue;
