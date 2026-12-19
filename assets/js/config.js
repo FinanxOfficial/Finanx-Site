@@ -18,3 +18,12 @@ export const ZAI_KEYS = ['4bb269686bdf4e65a50534b40356ca54.PXsKqH7dzIFgcegh','72
 
 /* Model is fixed to the free Z.AI tier. */
 export const ZAI_MODEL = 'glm-4.7-flash';
+
+/*
+  Supabase project for accounts, cross-device preferences and the broker
+  bridge. Only the publishable anon key belongs here; it is designed to be
+  public and every table is protected by row level security. Broker secrets
+  stay in the Supabase Edge Function and never enter this bundle.
+*/
+export const SUPABASE_URL = '';
+export const SUPABASE_KEY = '';

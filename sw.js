@@ -1,6 +1,6 @@
 /* Finanx service worker — offline shell, fresh data when online. */
 
-const VERSION = 'finanx-v21';
+const VERSION = 'finanx-v22';
 const SHELL = [
   './',
   './index.html',
@@ -9,6 +9,8 @@ const SHELL = [
   './assets/css/neo.css',
   './assets/js/app.js',
   './assets/js/cache.js',
+  './assets/js/cloud.js',
+  './assets/js/broker.js',
   './assets/js/patch.js',
   './assets/js/api.js',
   './assets/js/charts.js',

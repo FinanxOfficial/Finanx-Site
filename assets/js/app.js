@@ -9,10 +9,10 @@ import {
 } from './api.js';
 import { createChart, sparkline, gaugeSvg, refreshPalette } from './charts.js';
 import { patch } from './patch.js';
-import { pruneForecasts, listForecasts, clearForecasts, TTL_MS } from './cache.js';
+import { pruneForecasts, listForecasts, clearForecasts, writeForecast, TTL_MS } from './cache.js';
 import engine from './engine.js';
 import {
-  addTrade, positions, openPositions, isHeld, recents, pushRecent, newsSentiment, tiltedMove, suggestActions,
+  recents, pushRecent, newsSentiment, tiltedMove, suggestActions,
 } from './portfolio.js';
 import { ABOUT, PRIVACY, TERMS, UPDATED } from './legal.js';
 import {
@@ -20,6 +20,12 @@ import {
   PROVIDERS, DEFAULT_PREFS, loadPrefs, savePrefs, setPersist, clearSavedSessions,
 } from './chat.js';
 import { ZAI_KEY, ZAI_KEYS, ZAI_MODEL } from './config.js';
+import { cloud, subscribeCloud } from './cloud.js';
+import {
+  BROKER_PROVIDERS, BROKER_SCOPES, AUTOTRADE_MODES, DEFAULT_RISK,
+  providerDef as brokerProviderDef, accountOf, positionsMap, brokerPositionFor, buildTradePlan,
+  tradeReviewMessages, parseTradeReview, riskOf, planNotional,
+} from './broker.js';
 
 /* Assistant connection: the included Z.AI keys, or the visitor's own key for
    any supported provider. Own keys live only in this browser's storage. */
@@ -101,7 +107,10 @@ const state = {
   index: null,
   fundamentals: {},
   scan: { done: 0, total: 0, running: false },
-  watch: new Set(store.get('finanx.watchlist', ['AAPL', 'NVDA', 'MSFT', 'JPM'])),
+  watch: new Set(),
+  cloud: null,
+  brokerSheetOpen: false,
+  authMode: 'signin',
   route: { name: 'markets', param: null },
   range: '6M',
   cards: 'standard',
@@ -118,6 +127,13 @@ const state = {
   chat: { sessions: [], activeId: null, live: new Map(), editing: null, sidebar: null },
   charts: [],
   loadToken: 0,
+  autotradeTimer: null,
+  routeSyncTimer: null,
+  cloudPrefsTimer: null,
+  tradePlans: new Map(),
+  pendingCloudPrefs: {},
+  pendingRoute: null,
+  cacheRestoredFor: null,
 };
 
 /* ------------------------------------------------------------------ */
@@ -126,6 +142,8 @@ const state = {
 
 async function boot() {
   try {
+    subscribeCloud(handleCloudChange);
+    cloud.init();
     state.cards = readCardStyle();
     refreshPalette();
     const [index, fundamentals] = await Promise.all([loadIndex(), loadFundamentals()]);
@@ -143,6 +161,11 @@ async function boot() {
     // expiry times and the visible tab can claim its place at the front.
     engine.restore(hydratedRows());
     render();
+    if (state.pendingRoute) {
+      const next = state.pendingRoute;
+      state.pendingRoute = null;
+      location.hash = next;
+    }
     startEngine();
     updateLiveMeta();
     // Warm the board from the on-device forecast store while the network
@@ -151,7 +174,6 @@ async function boot() {
     loadStatus().then((status) => { state.pipeline = status; updateLiveMeta(); }).catch(() => {});
     startPolling();
     startBriefClock();
-    bindTrades();
     registerServiceWorker();
   } catch (error) {
     $('#main').innerHTML = `
@@ -450,6 +472,181 @@ async function refreshQuotes() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Cloud account state                                                */
+/* ------------------------------------------------------------------ */
+
+function signedOutPanelHtml(title, body) {
+  return `<section class="panel">
+    <div class="panel-head"><h3>${esc(title)}</h3></div>
+    <div class="panel-body">
+      <p class="muted-line">${esc(body)}</p>
+      <div class="asst-actions">
+        <a class="btn btn-primary btn-sm" href="#/settings">Sign in or create an account</a>
+      </div>
+    </div>
+  </section>`;
+}
+
+function assistantCloudPrefs() {
+  return {
+    provider: prefs.provider,
+    models: { ...prefs.models },
+    customEndpoint: prefs.customEndpoint,
+    enabled: prefs.enabled,
+    briefing: prefs.briefing,
+    share: { ...prefs.share },
+    saveHistory: prefs.saveHistory,
+    actions: prefs.actions,
+    style: prefs.style,
+  };
+}
+
+function baseCloudPrefs() {
+  return {
+    theme: currentTheme(),
+    cards: currentCardStyle(),
+    assistant: assistantCloudPrefs(),
+  };
+}
+
+function queueCloudPreferences(partial) {
+  if (!state.cloud?.signedIn) return;
+  Object.assign(state.pendingCloudPrefs || {}, partial);
+  clearTimeout(state.cloudPrefsTimer);
+  state.cloudPrefsTimer = setTimeout(() => {
+    const pending = state.pendingCloudPrefs || {};
+    state.pendingCloudPrefs = {};
+    cloud.savePreferences(pending).catch(() => {});
+  }, 650);
+}
+
+function applyAssistantCloudPrefs(value) {
+  if (!value || typeof value !== 'object') return;
+  prefs.provider = value.provider || prefs.provider;
+  prefs.models = { ...prefs.models, ...(value.models || {}) };
+  prefs.customEndpoint = value.customEndpoint ?? prefs.customEndpoint;
+  prefs.enabled = value.enabled ?? prefs.enabled;
+  prefs.briefing = value.briefing ?? prefs.briefing;
+  prefs.share = { ...prefs.share, ...(value.share || {}) };
+  prefs.saveHistory = value.saveHistory ?? prefs.saveHistory;
+  prefs.actions = value.actions ?? prefs.actions;
+  prefs.style = value.style || prefs.style;
+  savePrefs(prefs);
+  setPersist(prefs.saveHistory);
+}
+
+function applyCloudAccount(snap) {
+  if (!snap?.signedIn) return;
+  const prefsCloud = snap.preferences || {};
+  const hasCloudPrefs = Object.keys(prefsCloud).length > 0;
+  if (hasCloudPrefs) {
+    if (prefsCloud.theme === 'light' || prefsCloud.theme === 'dark') applyTheme(prefsCloud.theme);
+    if (prefsCloud.cards === 'standard' || prefsCloud.cards === 'compact') applyCardStyle(prefsCloud.cards);
+    applyAssistantCloudPrefs(prefsCloud.assistant);
+  }
+
+  let list = Array.isArray(snap.watchlist) ? snap.watchlist : [];
+  if (!list.length) {
+    const legacy = store.get('finanx.watchlist', []);
+    if (Array.isArray(legacy) && legacy.length) {
+      list = legacy.map((s) => String(s).toUpperCase()).slice(0, 200);
+      cloud.saveWatchlist(list).catch(() => {});
+    }
+  }
+  state.watch = new Set(list);
+  store.set('finanx.watchlist', [...state.watch]);
+
+  if (!hasCloudPrefs) {
+    cloud.savePreferences(baseCloudPrefs()).catch(() => {});
+  }
+
+  if (prefsCloud.restoreRoute !== false && prefsCloud.lastRoute) {
+    const hash = location.hash || '#/markets';
+    if (hash === '#/markets' && /^#\/(markets|discover|news|assistant|watchlist|portfolio|stock|cached|list)/.test(prefsCloud.lastRoute)) {
+      if (state.index) location.hash = prefsCloud.lastRoute;
+      else state.pendingRoute = prefsCloud.lastRoute;
+    }
+  }
+
+  if (prefsCloud.cloudCache !== false && state.cacheRestoredFor !== snap.user?.id) {
+    state.cacheRestoredFor = snap.user?.id;
+    cloud.restorePack(writeForecast).then((count) => {
+      if (count > 0) toast(`Restored ${count} cached ${count === 1 ? 'forecast' : 'forecasts'} from your account`);
+    }).catch(() => {});
+  }
+}
+
+function setPortfolioNav(show) {
+  $$('[data-nav="portfolio"]').forEach((a) => { a.hidden = !show; });
+}
+
+function cloudSettingsRefresh() {
+  if (state.route.name !== 'settings') return;
+  const account = $('#account-panel');
+  if (account) {
+    account.innerHTML = accountPanelHtml();
+    mountAccountPanel();
+  }
+  const broker = $('#broker-settings');
+  if (broker) {
+    broker.innerHTML = brokerSettingsHtml();
+    mountBrokerSettings();
+  }
+}
+
+let lastCloudSignature = '';
+let pendingCloudApply = false;
+function handleCloudChange(snap) {
+  const previous = state.cloud;
+  state.cloud = snap;
+  setPortfolioNav(Boolean(snap.hasPortfolio));
+  const userChanged = Boolean(previous?.user?.id !== snap.user?.id);
+  const signature = JSON.stringify({
+    user: snap.user?.id || null,
+    connections: (snap.connections || []).map((c) => [c.id, c.status, c.autotrade_mode, c.updated_at, c.last_synced_at, c.account_summary]),
+    positions: (snap.positions || []).map((p) => [p.connection_id, p.symbol, p.quantity, p.updated_at]),
+    proposals: (snap.proposals || []).map((p) => [p.id, p.status]),
+  });
+
+  if (userChanged) {
+    pendingCloudApply = Boolean(snap.signedIn);
+    if (!snap.signedIn) {
+      state.watch = new Set();
+      store.set('finanx.watchlist', []);
+    }
+    if (state.index && ['settings', 'watchlist', 'portfolio', 'markets'].includes(state.route.name)) render();
+    if (snap.signedIn) refreshApprovals();
+  } else if (signature !== lastCloudSignature) {
+    if (['markets', 'watchlist'].includes(state.route.name)) refreshMarketLists();
+    if (state.route.name === 'portfolio') { softRender(); mountPortfolio(); }
+    refreshApprovals();
+  }
+  lastCloudSignature = signature;
+  // Preferences and the watchlist only exist after hydration. Apply them once
+  // per signed-in user, not on the empty session snapshot that precedes it.
+  if (pendingCloudApply && snap.signedIn && snap.ready && snap.lastSync) {
+    pendingCloudApply = false;
+    applyCloudAccount(snap);
+    if (state.index && ['settings', 'watchlist', 'portfolio', 'markets'].includes(state.route.name)) render();
+  }
+  if (snap.signedIn) scheduleAutotrade();
+  cloudSettingsRefresh();
+}
+
+function maybeUploadCloudCache() {
+  if (!state.cloud?.signedIn || state.cloud.preferences?.cloudCache === false) return;
+  if (!state.cacheRows?.length || !state.watch.size) return;
+  let last = 0;
+  try { last = Number(JSON.parse(localStorage.getItem('finanx.cloud.upload') || '0')) || 0; } catch { /* ignore */ }
+  if (Date.now() - last < 6 * 60 * 60 * 1000) return;
+  const rows = state.cacheRows.filter((r) => state.watch.has(r.symbol)).slice(0, 80);
+  if (!rows.length) return;
+  cloud.uploadCachePack(rows).then(() => {
+    try { localStorage.setItem('finanx.cloud.upload', String(Date.now())); } catch { /* ignore */ }
+  }).catch(() => {});
+}
+
+/* ------------------------------------------------------------------ */
 /* Router                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -460,7 +657,7 @@ function parseRoute() {
   if (parts[0] === 'news' && parts[1]) return { name: 'article', param: decodeURIComponent(parts[1]) };
   if (parts[0] === 'list' && parts[1]) return { name: 'list', param: decodeURIComponent(parts[1]) };
   if (parts[0] === 'screener') return { name: 'markets', param: null };
-  const known = ['markets', 'watchlist', 'model', 'settings', 'discover', 'cached', 'news', 'about', 'privacy', 'terms', 'how', 'assistant'];
+  const known = ['markets', 'watchlist', 'portfolio', 'model', 'settings', 'discover', 'cached', 'news', 'about', 'privacy', 'terms', 'how', 'assistant'];
   if (known.includes(parts[0])) return { name: parts[0], param: null };
   return { name: 'markets', param: null };
 }
@@ -479,7 +676,7 @@ const NAV_PARENT = {
 };
 
 function setActiveNav() {
-  if (['markets', 'discover', 'watchlist', 'assistant', 'settings'].includes(state.route.name)) {
+  if (['markets', 'discover', 'watchlist', 'portfolio', 'assistant', 'settings'].includes(state.route.name)) {
     state.lastNav = state.route.name;
   }
   const mapped = NAV_PARENT[state.route.name];
@@ -497,6 +694,7 @@ function viewFor(name) {
     markets: viewMarkets,
     list: viewList,
     watchlist: viewWatchlist,
+    portfolio: viewPortfolio,
     stock: viewStock,
     settings: viewSettings,
     discover: viewDiscover,
@@ -546,6 +744,10 @@ function render() {
   window.scrollTo({ top: 0, behavior: 'instant' in window ? 'instant' : 'auto' });
   mountView();
   updateScanUI();
+  if (state.cloud?.signedIn && state.route.name !== 'settings') {
+    clearTimeout(state.routeSyncTimer);
+    state.routeSyncTimer = setTimeout(() => cloud.saveRoute(location.hash || '#/markets').catch(() => {}), 8000);
+  }
 }
 
 /* Leaving a page fades it out first, then the next page rises in. */
@@ -563,6 +765,12 @@ window.addEventListener('hashchange', () => {
 
 document.addEventListener('click', (e) => {
   if (e.target.closest('[data-open-search]')) openSearch();
+  const propose = e.target.closest('[data-propose]');
+  if (propose) {
+    e.preventDefault();
+    const plan = state.tradePlans.get(`${propose.dataset.propose}:${propose.dataset.side || 'buy'}`);
+    if (plan) openQueueSheet(plan);
+  }
 });
 
 /* Keep the chat viewport sized to the screen as the browser chrome moves. */
@@ -619,9 +827,14 @@ function starButton(symbol, extraClass = '') {
 }
 
 function toggleWatch(symbol) {
+  if (!state.cloud?.signedIn) {
+    toast('Sign in to use the watchlist', 'default', { action: 'Settings', onAction: () => { location.hash = '#/settings'; } });
+    return;
+  }
   if (state.watch.has(symbol)) state.watch.delete(symbol);
   else state.watch.add(symbol);
   store.set('finanx.watchlist', [...state.watch]);
+  cloud.saveWatchlist([...state.watch]);
   $$(`[data-star="${symbol}"]`).forEach((btn) => {
     const active = state.watch.has(symbol);
     btn.setAttribute('aria-pressed', String(active));
@@ -666,14 +879,6 @@ function openLink(href, label = 'Open') {
 /* ------------------------------------------------------------------ */
 /* Stock card                                                          */
 /* ------------------------------------------------------------------ */
-
-const BOUGHT_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
-const BUY_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
-
-function holdButton(symbol) {
-  const held = isHeld(symbol);
-  return `<button class="hold-btn" type="button" data-trade="${esc(symbol)}" aria-pressed="${held}" aria-label="${held ? `${symbol} is marked bought. Record a sale` : `Mark ${symbol} as bought`}" title="${held ? 'Bought' : 'Mark as bought'}">${held ? BOUGHT_SVG : BUY_SVG}</button>`;
-}
 
 /** History tail joined to the 30-day forecast path with its range band. */
 function predictionChart(s, a) {
@@ -766,7 +971,6 @@ function stockCardHtml(s, { reason = '' } = {}) {
           ${confidence}
         </div>
       </a>
-      ${holdButton(s.symbol)}
     </article>`;
   }
 
@@ -790,7 +994,6 @@ function stockCardHtml(s, { reason = '' } = {}) {
       ${predictionChart(s, a)}
       <div class="sc-foot">${stats}${reason ? `<span class="sc-sector">${esc(reason)}</span>` : ''}</div>
     </a>
-    ${holdButton(s.symbol)}
   </article>`;
 }
 
@@ -879,13 +1082,44 @@ function viewList() {
 
 function currentSuggestions() {
   if (!state.index) return [];
-  return suggestActions({
+  const brokerRows = state.cloud?.positions || [];
+  const list = suggestActions({
     stocks: state.index.stocks,
     analysisOf: analysis,
     newsItems: newsItems(),
     watch: [...state.watch],
     limit: 3,
+    positionMap: positionsMap(brokerRows),
   });
+  state.tradePlans = new Map();
+  const connections = cloud.tradingConnections().filter((c) => c.status === 'connected');
+  if (!connections.length || !state.cloud?.signedIn) return list;
+  for (const item of list) {
+    const selling = !['buy', 'add'].includes(item.action);
+    // A sell must be routed to the account that actually holds the shares.
+    // A buy goes to the first funded account, falling back to the first.
+    const holding = selling
+      ? connections.find((c) => Number(brokerPositionFor(brokerRows, c.id, item.symbol)?.quantity) > 0)
+      : null;
+    const connection = holding
+      || connections.find((c) => Number(accountOf(c).buyingPower) > 0)
+      || connections[0];
+    if (!connection) continue;
+    const s = stock(item.symbol);
+    const a = analysis(item.symbol);
+    const plan = buildTradePlan({
+      suggestion: item,
+      stock: s,
+      analysis: a,
+      connection,
+      brokerPosition: brokerPositionFor(brokerRows, connection.id, item.symbol),
+      buyingPower: accountOf(connection).buyingPower,
+    });
+    if (!plan) continue;
+    item.plan = plan;
+    state.tradePlans.set(`${plan.symbol}:${plan.side}`, plan);
+  }
+  return list;
 }
 
 function suggestionsHtml() {
@@ -895,14 +1129,15 @@ function suggestionsHtml() {
     return `<p class="muted-line">${ready ? 'No action needed right now.' : 'Waiting for forecasts…'}</p>`;
   }
   return `<ul class="suggest-list">${list.map((x) => {
-    const kind = x.action === 'buy' || x.action === 'add' ? 'buy' : x.action === 'sell' || x.action === 'trim' ? 'sell' : '';
+    const plan = x.plan;
     return `<li class="suggest" data-tone="${x.tone}">
       <div class="sg-head">
         <a class="ticker-link sg-sym" href="#/stock/${esc(x.symbol)}">${esc(x.symbol)}</a>
         <span class="sg-label" data-tone="${x.tone}">${esc(x.label)}</span>
-        ${kind ? `<button class="sg-rec" type="button" data-trade="${esc(x.symbol)}" data-kind="${kind}" ${x.fraction ? `data-fraction="${x.fraction}"` : ''}>Record</button>` : ''}
+        ${plan ? `<button class="sg-rec" type="button" data-propose="${esc(plan.symbol)}" data-side="${esc(plan.side)}">Queue trade</button>` : ''}
       </div>
       <p class="sg-text">${esc(x.text)}</p>
+      ${plan ? `<p class="sg-plan">${plan.quantity} ${plan.quantity === 1 ? 'share' : 'shares'} at market${plan.side === 'buy' ? ` · stop $${fmtPrice(plan.stop_price)}` : ''} · 21-day horizon · ${Math.round(plan.confidence || 0)}% confidence</p>` : ''}
     </li>`;
   }).join('')}</ul>`;
 }
@@ -917,59 +1152,6 @@ function suggestionsContext() {
 /* ------------------------------------------------------------------ */
 /* Trade sheet (bought or sold)                                        */
 /* ------------------------------------------------------------------ */
-
-function openTradeSheet(symbol, kind = null, fraction = null) {
-  const s = stock(symbol);
-  if (!s) return;
-  document.querySelector('.sheet-backdrop')?.remove();
-  const position = positions().get(symbol);
-  const held = Boolean(position && position.open);
-  const mode = kind || (held ? 'sell' : 'buy');
-  const prefill = fraction && position?.shares ? Math.max(0.0001, +(position.shares * fraction).toFixed(4)) : '';
-  const wrap = document.createElement('div');
-  wrap.className = 'sheet-backdrop';
-  wrap.innerHTML = `<form class="sheet" role="dialog" aria-modal="true" aria-label="Record a trade" novalidate>
-    <h3>${esc(symbol)}</h3>
-    <div class="seg" role="group" aria-label="Trade type">
-      <button type="button" data-kind="buy" aria-pressed="${mode === 'buy'}">Bought</button>
-      <button type="button" data-kind="sell" aria-pressed="${mode === 'sell'}">Sold</button>
-    </div>
-    <label class="field"><span>Shares (optional)</span><input class="input num" name="shares" inputmode="decimal" placeholder="Optional" value="${prefill}" /></label>
-    <label class="field"><span>Price (optional)</span><input class="input num" name="price" inputmode="decimal" placeholder="$${fmtPrice(s.price)}" /></label>
-    <label class="field"><span>Date (optional)</span><input class="input num" name="date" type="date" max="${new Date().toISOString().slice(0, 10)}" /></label>
-    <div class="sheet-actions">
-      <button class="btn" type="button" data-cancel>Cancel</button>
-      <button class="btn btn-primary" type="submit">Confirm</button>
-    </div>
-  </form>`;
-  document.body.appendChild(wrap);
-  let current = mode;
-  const form = wrap.querySelector('form');
-  const close = () => wrap.remove();
-  wrap.addEventListener('click', (e) => { if (e.target === wrap) close(); });
-  form.querySelector('[data-cancel]').addEventListener('click', close);
-  form.querySelectorAll('[data-kind]').forEach((btn) => btn.addEventListener('click', () => {
-    current = btn.dataset.kind;
-    form.querySelectorAll('[data-kind]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
-  }));
-  form.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const data = new FormData(form);
-    const date = String(data.get('date') || '');
-    addTrade({
-      symbol,
-      kind: current,
-      shares: data.get('shares') || null,
-      price: data.get('price') || s.price,
-      ts: date ? new Date(`${date}T12:00:00`).getTime() : Date.now(),
-    });
-    close();
-    toast(current === 'buy' ? `${symbol} marked as bought` : `${symbol} marked as sold`, current === 'buy' ? 'up' : 'default');
-    softRender();
-    refreshWatchlist();
-  });
-  setTimeout(() => form.querySelector('input')?.focus(), 30);
-}
 
 /* ------------------------------------------------------------------ */
 /* Views — Home                                                        */
@@ -1086,6 +1268,7 @@ function viewMarkets() {
       <section class="blk home-actions" id="sect-actions">
         <div class="blk-head"><h3>Suggested actions</h3></div>
         <div id="suggest-body">${suggestionsHtml()}</div>
+        <div id="approval-body">${approvalsHtml()}</div>
       </section>
       <div class="home-sectors">${marketSectorsBlock(3)}</div>
     </div>
@@ -1150,48 +1333,20 @@ function refreshMarketLists() {
 /* Views — Watchlist                                                   */
 /* ------------------------------------------------------------------ */
 
-function portfolioStripHtml() {
-  const open = openPositions().filter((p) => stock(p.symbol));
-  const valued = open.filter((p) => p.known && p.shares > 0 && Number.isFinite(stock(p.symbol)?.price));
-  const value = valued.reduce((sum, p) => sum + p.shares * stock(p.symbol).price, 0);
-  const day = valued.reduce((sum, p) => sum + p.shares * stock(p.symbol).price * ((stock(p.symbol).changePct || 0) / 100), 0);
-  const dayPct = value - day > 0 ? (day / (value - day)) * 100 : null;
-  const stat = (label, val, sub, tone = '') => `<div class="pf-stat">
-    <span class="pf-label">${label}</span>
-    <span class="pf-val num ${tone}">${val}</span>
-    <span class="pf-sub">${sub}</span>
-  </div>`;
-  return `<section class="pf-strip" aria-label="Portfolio summary">
-    ${stat('Open positions', String(open.length), open.length ? `${valued.length} with share counts` : 'None recorded yet')}
-    ${stat('Market value', value ? `$${fmtCompact(value)}` : '—', valued.length ? 'Across recorded positions' : 'Add shares to track value')}
-    ${stat('Today', day ? `${day > 0 ? '+' : '−'}$${fmtCompact(Math.abs(day))}` : '—', dayPct === null ? 'No day change yet' : `${fmtPct(dayPct, 2)} today`, day > 0 ? 'up' : day < 0 ? 'down' : '')}
-    ${stat('Watching', String(state.watch.size), 'Tickers on your list')}
-  </section>`;
-}
-
 function viewWatchlist() {
+  if (!state.cloud?.signedIn) {
+    return `
+    <div class="view">
+      <h1>Watchlist</h1>
+      ${signedOutPanelHtml('Your watchlist follows you between devices.', 'Sign in to star tickers, keep preferences in sync and unlock cloud cache restore.')}
+    </div>`;
+  }
   return `
   <div class="view">
     <h1>Watchlist</h1>
-    ${portfolioStripHtml()}
     <section class="blk" id="sect-wl-actions">
       <div class="blk-head"><h3>Suggested actions</h3></div>
       <div id="wl-suggest">${suggestionsHtml()}</div>
-    </section>
-    <hr class="div" />
-    <section class="blk" id="sect-add">
-      <div class="blk-head"><h3>Add bought stock</h3></div>
-      <form class="add-form" id="add-form" novalidate>
-        <input class="input num" name="symbol" placeholder="Ticker" autocapitalize="characters" autocomplete="off" aria-label="Ticker" required />
-        <input class="input num" name="shares" inputmode="decimal" placeholder="Shares" aria-label="Shares (optional)" />
-        <input class="input num" name="date" type="date" aria-label="Date (optional, blank is now)" max="${new Date().toISOString().slice(0, 10)}" />
-        <div class="seg" role="group" aria-label="Trade type">
-          <button type="button" data-kind="buy" aria-pressed="true">Bought</button>
-          <button type="button" data-kind="sell" aria-pressed="false">Sold</button>
-        </div>
-        <button class="btn btn-primary" type="submit">Add</button>
-      </form>
-      <div id="holdings">${holdingsHtml()}</div>
     </section>
     <hr class="div" />
     <section class="blk" id="sect-watching">
@@ -1199,22 +1354,6 @@ function viewWatchlist() {
       <div id="watch-content">${watchContent([...state.watch].filter((s) => stock(s)))}</div>
     </section>
   </div>`;
-}
-
-function holdingsHtml() {
-  const open = openPositions().filter((p) => stock(p.symbol));
-  if (!open.length) return '';
-  return `<div class="holdings">${open.map((p) => {
-    const s = stock(p.symbol);
-    const pl = p.cost ? s.price / p.cost - 1 : null;
-    return `<div class="hold-row">
-      <a class="ticker-link" href="#/stock/${esc(p.symbol)}">${esc(p.symbol)}</a>
-      <span class="num">${p.known && p.shares ? `${+p.shares.toFixed(4)} sh` : 'shares not set'}</span>
-      <span class="num">${p.cost ? `cost $${fmtPrice(p.cost)}` : ''}</span>
-      <span class="num ${pl === null ? '' : pctClass(pl)}">${pl === null ? '' : fmtPct(pl * 100, 1)}</span>
-      <button class="link-btn" type="button" data-trade="${esc(p.symbol)}" data-kind="sell">Sold</button>
-    </div>`;
-  }).join('')}</div>`;
 }
 
 function watchContent(symbols) {
@@ -1231,33 +1370,12 @@ function refreshWatchlist() {
   patch(el, watchContent([...state.watch].filter((s) => stock(s))));
   const sg = $('#wl-suggest');
   if (sg) patch(sg, suggestionsHtml());
-  const h = $('#holdings');
-  if (h) patch(h, holdingsHtml());
   bindStars();
   prioritiseDisplayed();
 }
 
 function mountWatchlist() {
-  let kind = 'buy';
-  const form = $('#add-form');
-  if (!form) return;
-  form.querySelectorAll('[data-kind]').forEach((btn) => btn.addEventListener('click', () => {
-    kind = btn.dataset.kind;
-    form.querySelectorAll('[data-kind]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
-  }));
-  form.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const data = new FormData(form);
-    const symbol = String(data.get('symbol') || '').trim().toUpperCase().replace(/^\$/, '');
-    const s = stock(symbol);
-    if (!s) { toast(symbol ? `${symbol} is not in the universe` : 'Enter a ticker', 'down'); return; }
-    const date = String(data.get('date') || '');
-    addTrade({ symbol, kind, shares: data.get('shares') || null, price: s.price, ts: date ? new Date(`${date}T12:00:00`).getTime() : Date.now() });
-    form.reset();
-    toast(kind === 'buy' ? `${symbol} marked as bought` : `${symbol} marked as sold`, kind === 'buy' ? 'up' : 'default');
-    softRender();
-    refreshWatchlist();
-  });
+  // Watchlist is now purely a list; holdings come from the connected broker.
 }
 
 /* ------------------------------------------------------------------ */
@@ -1367,7 +1485,6 @@ function viewStock() {
         <p class="sub">${deltaEl(s.changePct)} <span>${fmtSigned(s.change)} today</span></p>
         <div style="margin-top:var(--space-3);display:flex;gap:var(--space-2);justify-content:inherit;flex-wrap:wrap">
           ${starButton(symbol)}
-          <button class="btn btn-sm" type="button" data-trade="${esc(symbol)}">Record trade</button>
           <a class="btn btn-sm" href="https://finance.yahoo.com/quote/${encodeURIComponent(symbol)}" target="_blank" rel="noopener noreferrer">Yahoo ↗</a>
         </div>
       </div>
@@ -1565,6 +1682,114 @@ function peersHtml(symbol, sector) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Views — Portfolio (broker-backed)                                  */
+/* ------------------------------------------------------------------ */
+
+function portfolioPositionRows(connectionId) {
+  const rows = cloud.positionsFor(connectionId);
+  if (!rows.length) return '<tr><td colspan="6"><div class="table-empty">No open positions reported by this broker yet.</div></td></tr>';
+  return rows.map((p) => {
+    const s = stock(p.symbol);
+    const qty = Number(p.quantity);
+    const price = Number.isFinite(Number(p.current_price)) ? Number(p.current_price) : (s?.price ?? null);
+    const avg = Number.isFinite(Number(p.avg_price)) ? Number(p.avg_price) : null;
+    const value = Number.isFinite(Number(p.market_value)) ? Number(p.market_value) : (price !== null ? price * qty : null);
+    const pl = Number.isFinite(Number(p.unrealized_pl)) ? Number(p.unrealized_pl) : (price !== null && avg !== null ? (price - avg) * qty : null);
+    const plPct = pl !== null && avg !== null && qty ? pl / Math.abs(avg * qty) : null;
+    return `<tr>
+      <td><a class="row-link" href="#/stock/${esc(p.symbol)}"><span class="cell-sym"><span class="t">${esc(p.symbol)}</span><span class="s">${esc(p.name || s?.name || '')}</span></span></a></td>
+      <td class="mono" data-label="Shares">${Number.isFinite(qty) ? +qty.toFixed(4) : '—'}</td>
+      <td class="mono" data-label="Avg cost">${avg !== null ? moneyOf(avg, p.currency) : '—'}</td>
+      <td class="mono" data-label="Price">${price !== null ? moneyOf(price, p.currency) : '—'}</td>
+      <td class="mono" data-label="Value">${value !== null ? moneyOf(value, p.currency) : '—'}</td>
+      <td class="mono ${pl > 0 ? 'up' : pl < 0 ? 'down' : ''}" data-label="P / L">${pl !== null ? `${pl > 0 ? '+' : ''}${moneyOf(pl, p.currency)}` : '—'}${plPct !== null ? `<span class="flat"> ${fmtPct(plPct * 100, 1)}</span>` : ''}</td>
+    </tr>`;
+  }).join('');
+}
+
+function portfolioAccountHtml(connection) {
+  const account = accountOf(connection);
+  const def = brokerProviderDef(connection.provider);
+  const positions = cloud.positionsFor(connection.id);
+  const summary = connection.account_summary || {};
+  const currency = account.currency;
+  const canMoney = (connection.scopes || []).includes('read_account');
+  return `<section class="portfolio-account">
+    <div class="portfolio-account-head">
+      <div><h3>${esc(connection.label || def.label)}</h3><p class="muted-line">${esc(def.short)} · ${esc(connection.environment === 'paper' ? 'Paper account' : 'Live account')} · ${positions.length} ${positions.length === 1 ? 'position' : 'positions'}</p></div>
+      <span class="broker-pill" data-tone="${connection.status === 'error' ? 'down' : 'up'}">${esc(connection.status === 'error' ? 'Sync issue' : 'Connected')}</span>
+    </div>
+    ${canMoney ? `<dl class="stat-grid portfolio-stats">
+      <div class="stat"><dt>Account value</dt><dd>${moneyOf(account.equity, currency)}</dd></div>
+      <div class="stat"><dt>Cash</dt><dd>${moneyOf(account.cash, currency)}</dd></div>
+      <div class="stat"><dt>Buying power</dt><dd>${moneyOf(account.buyingPower, currency)}</dd></div>
+      <div class="stat"><dt>Open profit / loss</dt><dd class="${account.unrealizedPl > 0 ? 'up' : account.unrealizedPl < 0 ? 'down' : ''}">${moneyOf(account.unrealizedPl, currency)}</dd></div>
+    </dl>` : '<p class="muted-line" style="margin-top:var(--space-4)">Cash and account value are not shared with Finanx. Reconnect this broker with read access to money if you want them here.</p>'}
+    <div class="table-wrap" style="margin-top:var(--space-4)">
+      <table class="data-table data-table-compact portfolio-positions" aria-label="${esc(def.short)} positions">
+        <thead><tr><th scope="col">Holding</th><th scope="col">Shares</th><th scope="col">Avg cost</th><th scope="col">Price</th><th scope="col">Value</th><th scope="col">P / L</th></tr></thead>
+        <tbody>${portfolioPositionRows(connection.id)}</tbody>
+      </table>
+    </div>
+    <div class="portfolio-data">
+      ${canMoney ? `<span>Account ${esc(String(summary.accountId || '—'))}</span><span>Currency ${esc(currency)}</span>` : ''}
+      <span>${connection.last_synced_at ? `Synced ${esc(timeAgo(connection.last_synced_at))}` : 'Not synced yet'}</span>
+      ${connection.last_error ? `<span class="down">${esc(connection.last_error)}</span>` : ''}
+      <a class="text-link" href="#/settings">Manage connection</a>
+    </div>
+  </section>`;
+}
+
+function viewPortfolio() {
+  if (!state.cloud?.signedIn) {
+    return `<div class="view"><h1>Portfolio</h1>${signedOutPanelHtml('Connect your brokerage to see your real portfolio.', 'Sign in, then connect Trading 212 or Alpaca with read access to stocks and shares bought.')}</div>`;
+  }
+  const connections = (state.cloud?.connections || []).filter((c) => c.status !== 'revoked' && (c.scopes || []).includes('read_portfolio'));
+  if (!connections.length) {
+    return `<div class="view"><h1>Portfolio</h1>
+      <section class="panel"><div class="panel-head"><h3>No broker connected</h3></div><div class="panel-body">
+        <p class="muted-line">Connect a trading platform with read access to stocks and shares bought. Portfolio then shows your actual holdings, cash, buying power and profit or loss, and suggested actions use those positions.</p>
+        <div class="asst-actions"><a class="btn btn-primary btn-sm" href="#/settings">Connect a broker</a></div>
+      </div></section>
+    </div>`;
+  }
+  const latest = connections.reduce((max, c) => Math.max(max, c.last_synced_at ? new Date(c.last_synced_at).getTime() : 0), 0);
+  return `<div class="view">
+    <div class="view-head"><div><h1>Portfolio</h1><p class="view-sub">Actual holdings and account data from your connected brokers.</p></div>
+      <div class="view-actions"><button class="btn btn-sm" type="button" id="portfolio-refresh">Refresh</button></div>
+    </div>
+    ${latest ? `<p class="panel-meta portfolio-sync">Last broker sync ${esc(timeAgo(new Date(latest).toISOString()))}. ${state.cloud.positions.length} open ${state.cloud.positions.length === 1 ? 'position' : 'positions'} across ${connections.length} ${connections.length === 1 ? 'account' : 'accounts'}.</p>` : ''}
+    ${connections.map(portfolioAccountHtml).join('<hr class="div" />')}
+    <p class="fine-print">Values come from the broker and its cached snapshot, which may lag the live market. Nothing here is investment advice.</p>
+  </div>`;
+}
+
+function mountPortfolio() {
+  $('#portfolio-refresh')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Syncing…';
+    try {
+      await cloud.syncAllBrokers();
+      toast('Broker portfolio refreshed');
+      render();
+    } catch (error) {
+      toast(String(error.message || error).slice(0, 140), 'down');
+      btn.disabled = false;
+      btn.textContent = 'Refresh';
+    }
+  });
+  if (!state.cloud?.signedIn) return;
+  const connections = (state.cloud?.connections || []).filter((c) => c.status !== 'revoked' && (c.scopes || []).includes('read_portfolio'));
+  const oldest = connections.reduce((min, c) => Math.min(min, c.last_synced_at ? new Date(c.last_synced_at).getTime() : 0), Number.POSITIVE_INFINITY);
+  if (connections.length && Date.now() - oldest > 30 * 60 * 1000) {
+    cloud.syncAllBrokers().then(() => {
+      if (state.route.name === 'portfolio') render();
+    }).catch(() => {});
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Views — Watchlist                                                  */
 /* ------------------------------------------------------------------ */
 
@@ -1601,6 +1826,817 @@ function clockOf(ms) {
 }
 
 
+/* ------------------------------------------------------------------ */
+/* Settings — account                                                 */
+/* ------------------------------------------------------------------ */
+
+function accountPanelHtml() {
+  const snap = state.cloud || { configured: false, ready: false, signedIn: false };
+  if (!snap.configured) {
+    return `<section class="panel">
+      <div class="panel-head"><h3>Cloud account</h3><span class="panel-meta">Not configured</span></div>
+      <div class="panel-body">
+        <p class="muted-line">Add the Supabase project URL and publishable key to enable accounts, cross-device sync and broker connections.</p>
+      </div>
+    </section>`;
+  }
+  if (!snap.ready) {
+    return `<section class="panel"><div class="panel-body"><div class="skel skel-line" style="width:45%"></div><div class="skel skel-line" style="width:70%;margin-top:var(--space-3)"></div></div></section>`;
+  }
+  if (!snap.signedIn) {
+    const signup = state.authMode === 'signup';
+    return `<section class="panel">
+      <div class="panel-head"><h3>Your Finanx account</h3><span class="panel-meta">Email and password</span></div>
+      <div class="panel-body asst-form">
+        <div class="segmented" role="group" aria-label="Account action">
+          <button type="button" data-auth-tab="signin" aria-pressed="${!signup}">Sign in</button>
+          <button type="button" data-auth-tab="signup" aria-pressed="${signup}">Create account</button>
+        </div>
+        <form id="auth-form" class="asst-form" novalidate>
+          <label class="field"><span>Email</span><input class="input" id="auth-email" name="email" type="email" autocomplete="email" spellcheck="false" required /></label>
+          <label class="field"><span>Password</span><input class="input" id="auth-password" name="password" type="password" autocomplete="${signup ? 'new-password' : 'current-password'}" minlength="6" required /></label>
+          ${signup ? `<label class="field"><span>Username (optional)</span><input class="input" id="auth-username" name="username" type="text" autocomplete="username" spellcheck="false" placeholder="lowercase, 3–24 characters" /></label>` : ''}
+          <div class="asst-actions">
+            <button class="btn btn-primary btn-sm" id="auth-submit" type="submit">${signup ? 'Create account' : 'Sign in'}</button>
+            ${signup ? '' : '<button class="btn btn-sm" id="auth-forgot" type="button">Forgot password</button>'}
+            <span class="asst-test-result" id="auth-status" role="status" aria-live="polite"></span>
+          </div>
+        </form>
+        <p class="fine-print">Your watchlist, appearance and assistant preferences sync across devices. Trading keys are stored separately and encrypted.</p>
+      </div>
+    </section>`;
+  }
+  if (snap.recovering) {
+    return `<section class="panel">
+      <div class="panel-head"><h3>Set a new password</h3><span class="panel-meta">Secure reset link</span></div>
+      <div class="panel-body asst-form">
+        <form id="recovery-form" class="asst-form" novalidate>
+          <label class="field"><span>New password</span><input class="input" id="recovery-password" type="password" autocomplete="new-password" minlength="6" required /></label>
+          <label class="field"><span>Confirm new password</span><input class="input" id="recovery-confirm" type="password" autocomplete="new-password" minlength="6" required /></label>
+          <div class="asst-actions">
+            <button class="btn btn-primary btn-sm" id="recovery-submit" type="submit">Update password</button>
+            <button class="btn btn-sm" id="recovery-cancel" type="button">Cancel</button>
+            <span class="asst-test-result" id="recovery-status" role="status" aria-live="polite"></span>
+          </div>
+        </form>
+      </div>
+    </section>`;
+  }
+  const profile = snap.profile || {};
+  const name = profile.display_name || profile.username || snap.user?.email || 'Investor';
+  const initials = String(name).trim().split(/\s+/).slice(0, 2).map((part) => part[0] || '').join('').toUpperCase();
+  const last = snap.lastSync ? timeAgo(new Date(snap.lastSync).toISOString()) : 'just now';
+  const cloudCache = snap.preferences?.cloudCache !== false;
+  const restoreRoute = snap.preferences?.restoreRoute !== false;
+  return `<section class="panel">
+    <div class="panel-head"><h3>${esc(profile.username || 'Your account')}</h3><span class="panel-meta">Synced ${esc(last)}</span></div>
+    <div class="panel-body asst-form">
+      <div class="account-identity">
+        <span class="account-avatar" aria-hidden="true">${esc(initials || 'F')}</span>
+        <div>
+          <strong>${esc(profile.display_name || profile.username || 'Finanx investor')}</strong>
+          <p class="muted-line">${esc(snap.user?.email || '')}</p>
+        </div>
+      </div>
+      <div class="field-row">
+        <label class="field"><span>Username</span><input class="input" id="profile-username" type="text" spellcheck="false" autocomplete="username" value="${esc(profile.username || '')}" placeholder="3–24 characters" /></label>
+        <label class="field"><span>Display name</span><input class="input" id="profile-name" type="text" autocomplete="name" value="${esc(profile.display_name || '')}" placeholder="Optional" /></label>
+      </div>
+      <div class="asst-actions">
+        <button class="btn btn-sm btn-primary" id="profile-save" type="button">Save profile</button>
+        <button class="btn btn-sm" id="cloud-sync-now" type="button">Sync now</button>
+        <button class="btn btn-sm" id="cloud-signout" type="button">Sign out</button>
+        <span class="asst-test-result" id="profile-status" role="status" aria-live="polite"></span>
+      </div>
+      <div class="cloud-toggles">
+        <label class="toggle-row"><span class="toggle-copy"><strong>Cloud cache for offline use</strong></span><input class="switch" type="checkbox" data-cloud-pref="cloudCache" ${cloudCache ? 'checked' : ''} role="switch" /></label>
+        <label class="toggle-row"><span class="toggle-copy"><strong>Restore last page on a new device</strong></span><input class="switch" type="checkbox" data-cloud-pref="restoreRoute" ${restoreRoute ? 'checked' : ''} role="switch" /></label>
+      </div>
+      <p class="fine-print">Cloud cache holds up to 80 recent forecasts for your watchlist, capped at 200 KB. The full market universe stays on-device so the free plan is not used for bulk storage.</p>
+    </div>
+  </section>`;
+}
+
+function refreshAccountPanel() {
+  const root = $('#account-panel');
+  if (!root) return;
+  root.innerHTML = accountPanelHtml();
+  mountAccountPanel();
+}
+
+function mountAccountPanel() {
+  const root = $('#account-panel');
+  if (!root) return;
+  root.querySelectorAll('[data-auth-tab]').forEach((btn) => btn.addEventListener('click', () => {
+    state.authMode = btn.dataset.authTab === 'signup' ? 'signup' : 'signin';
+    refreshAccountPanel();
+  }));
+
+  const recovery = $('#recovery-form');
+  recovery?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const password = String($('#recovery-password')?.value || '');
+    const confirm = String($('#recovery-confirm')?.value || '');
+    const status = $('#recovery-status');
+    const submit = $('#recovery-submit');
+    if (password.length < 6) { if (status) { status.dataset.tone = 'down'; status.textContent = 'Use at least six characters.'; } return; }
+    if (password !== confirm) { if (status) { status.dataset.tone = 'down'; status.textContent = 'The passwords do not match.'; } return; }
+    if (submit) submit.disabled = true;
+    if (status) { status.dataset.tone = ''; status.textContent = 'Updating password…'; }
+    try {
+      await cloud.updatePassword(password);
+      toast('Password updated');
+      refreshAccountPanel();
+    } catch (error) {
+      if (status) { status.dataset.tone = 'down'; status.textContent = String(error.message || error).slice(0, 180); }
+      if (submit) submit.disabled = false;
+    }
+  });
+  $('#recovery-cancel')?.addEventListener('click', () => {
+    cloud.cancelRecovery();
+    refreshAccountPanel();
+  });
+
+  const form = $('#auth-form');
+  form?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const email = String($('#auth-email')?.value || '').trim();
+    const password = String($('#auth-password')?.value || '');
+    const username = String($('#auth-username')?.value || '').trim().toLowerCase();
+    const status = $('#auth-status');
+    const submit = $('#auth-submit');
+    if (!email || !password) { if (status) status.textContent = 'Enter your email and password.'; return; }
+    if (password.length < 6) { if (status) status.textContent = 'Use at least six characters.'; return; }
+    if (username && !/^[a-z0-9_]{3,24}$/.test(username)) { if (status) status.textContent = 'Usernames use 3–24 lowercase letters, numbers or underscores.'; return; }
+    if (submit) submit.disabled = true;
+    if (status) { status.dataset.tone = ''; status.textContent = state.authMode === 'signup' ? 'Creating your account…' : 'Signing in…'; }
+    try {
+      if (state.authMode === 'signup') {
+        const result = await cloud.signUp(email, password, username);
+        if (result.needsConfirmation) {
+          if (status) status.textContent = 'Check your email to confirm the account, then sign in here.';
+          toast('Confirmation email sent');
+        } else {
+          toast('Account created');
+        }
+      } else {
+        await cloud.signIn(email, password);
+        toast('Signed in');
+      }
+    } catch (error) {
+      if (status) { status.dataset.tone = 'down'; status.textContent = String(error.message || error).slice(0, 180); }
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  });
+
+  $('#auth-forgot')?.addEventListener('click', async () => {
+    const email = String($('#auth-email')?.value || '').trim();
+    const status = $('#auth-status');
+    if (!email) { if (status) status.textContent = 'Enter your email first.'; return; }
+    if (status) status.textContent = 'Sending reset email…';
+    try {
+      await cloud.sendPasswordReset(email);
+      if (status) status.textContent = 'Reset email sent. Check your inbox.';
+    } catch (error) {
+      if (status) { status.dataset.tone = 'down'; status.textContent = String(error.message || error).slice(0, 180); }
+    }
+  });
+
+  $('#profile-save')?.addEventListener('click', async () => {
+    const username = String($('#profile-username')?.value || '').trim().toLowerCase();
+    const displayName = String($('#profile-name')?.value || '').trim();
+    const status = $('#profile-status');
+    if (username && !/^[a-z0-9_]{3,24}$/.test(username)) {
+      if (status) { status.dataset.tone = 'down'; status.textContent = 'Usernames use 3–24 lowercase letters, numbers or underscores.'; }
+      return;
+    }
+    if (status) { status.dataset.tone = ''; status.textContent = 'Saving…'; }
+    try {
+      await cloud.updateProfile({ username: username || null, displayName });
+      toast('Profile saved');
+      if (status) status.textContent = 'Saved';
+    } catch (error) {
+      const message = /duplicate|unique/i.test(String(error.message)) ? 'That username is already taken.' : String(error.message || error);
+      if (status) { status.dataset.tone = 'down'; status.textContent = message.slice(0, 180); }
+    }
+  });
+
+  $('#cloud-sync-now')?.addEventListener('click', async () => {
+    const status = $('#profile-status');
+    if (status) { status.dataset.tone = ''; status.textContent = 'Syncing…'; }
+    try {
+      await cloud.syncAllBrokers();
+      await cloud.refresh();
+      toast('Cloud data refreshed');
+      if (status) status.textContent = 'Up to date';
+    } catch (error) {
+      if (status) { status.dataset.tone = 'down'; status.textContent = String(error.message || error).slice(0, 180); }
+    }
+  });
+
+  $('#cloud-signout')?.addEventListener('click', async () => {
+    await cloud.signOut();
+    toast('Signed out');
+  });
+
+  root.querySelectorAll('[data-cloud-pref]').forEach((input) => input.addEventListener('change', () => {
+    cloud.savePreferences({ [input.dataset.cloudPref]: input.checked }).catch(() => {});
+    if (input.dataset.cloudPref === 'cloudCache' && input.checked && state.cloud?.signedIn) {
+      cloud.restorePack(writeForecast).catch(() => {});
+    }
+  }));
+}
+
+/* ------------------------------------------------------------------ */
+/* Settings — brokers, permissions and autotrading                    */
+/* ------------------------------------------------------------------ */
+
+function moneyOf(value, currency = 'USD') {
+  if (!Number.isFinite(Number(value))) return '—';
+  try {
+    return new Intl.NumberFormat(undefined, { style: 'currency', currency, maximumFractionDigits: 2 }).format(Number(value));
+  } catch {
+    return `$${fmtPrice(Number(value))}`;
+  }
+}
+
+function riskFieldsHtml(risk) {
+  const r = { ...DEFAULT_RISK, ...(risk || {}) };
+  return `<div class="field-row risk-fields">
+    <label class="field"><span>Max per order</span><input class="input num" data-risk-field="maxOrder" type="number" min="10" max="100000" step="10" value="${Number(r.maxOrder)}" /></label>
+    <label class="field"><span>Max trades a day</span><input class="input num" data-risk-field="maxDailyTrades" type="number" min="1" max="20" step="1" value="${Number(r.maxDailyTrades)}" /></label>
+    <label class="field"><span>Stop loss %</span><input class="input num" data-risk-field="stopLossPct" type="number" min="1" max="50" step="0.5" value="${Number(r.stopLossPct)}" /></label>
+    <label class="field"><span>Min confidence</span><input class="input num" data-risk-field="minConfidence" type="number" min="0" max="100" step="1" value="${Number(r.minConfidence)}" /></label>
+    <label class="field"><span>Min score</span><input class="input num" data-risk-field="minScore" type="number" min="0" max="100" step="1" value="${Number(r.minScore)}" /></label>
+  </div>`;
+}
+
+function readRiskFields(root) {
+  const out = { ...DEFAULT_RISK };
+  root?.querySelectorAll('[data-risk-field]').forEach((input) => {
+    const n = Number(input.value);
+    if (Number.isFinite(n)) out[input.dataset.riskField] = n;
+  });
+  return out;
+}
+
+function brokerConnectionHtml(connection) {
+  const def = brokerProviderDef(connection.provider);
+  const account = accountOf(connection);
+  const scopes = connection.scopes || [];
+  const trade = scopes.includes('trade');
+  const canMoney = scopes.includes('read_account');
+  const mode = connection.autotrade_mode || 'off';
+  const status = connection.status === 'error' ? 'Needs attention' : connection.status === 'revoked' ? 'Revoked' : 'Connected';
+  return `<section class="panel broker-connection" data-connection="${esc(connection.id)}">
+    <div class="panel-head">
+      <h3>${esc(connection.label || def.label)}</h3>
+      <span class="panel-meta">${esc(def.short)} · ${esc(connection.environment === 'paper' ? 'Paper' : 'Live')} · ${esc(status)}</span>
+    </div>
+    <div class="panel-body asst-form">
+      <div class="broker-meta">
+        <span class="broker-pill" data-tone="${connection.status === 'error' ? 'down' : 'up'}">${esc(status)}</span>
+        ${scopes.map((scope) => `<span class="broker-pill">${esc(BROKER_SCOPES.find(([id]) => id === scope)?.[1] || scope)}</span>`).join('')}
+      </div>
+      ${canMoney ? `<div class="broker-money">
+        <div><span>Account value</span><strong class="num">${moneyOf(account.equity, account.currency)}</strong></div>
+        <div><span>Cash</span><strong class="num">${moneyOf(account.cash, account.currency)}</strong></div>
+        <div><span>Buying power</span><strong class="num">${moneyOf(account.buyingPower, account.currency)}</strong></div>
+        <div><span>Open P/L</span><strong class="num ${account.unrealizedPl > 0 ? 'up' : account.unrealizedPl < 0 ? 'down' : ''}">${moneyOf(account.unrealizedPl, account.currency)}</strong></div>
+      </div>` : '<p class="muted-line">Cash and account value are not shared with Finanx under the permissions you chose.</p>'}
+      ${trade ? `<div class="field"><span>Autotrading</span>
+        <div class="segmented" role="group" aria-label="Autotrading mode">
+          ${AUTOTRADE_MODES.map(([id, label]) => `<button type="button" data-auto-mode="${id}" data-for="${esc(connection.id)}" aria-pressed="${mode === id}">${esc(label)}</button>`).join('')}
+        </div>
+      </div>
+      <p class="muted-line">${esc(AUTOTRADE_MODES.find(([id]) => id === mode)?.[2] || '')}</p>
+      <div class="broker-risk"><div class="field"><span>Risk limits</span></div>${riskFieldsHtml(connection.risk)}</div>
+      <div class="asst-actions">
+        <button class="btn btn-sm btn-primary" type="button" data-save-risk="${esc(connection.id)}">Save limits</button>
+        <button class="btn btn-sm" type="button" data-sync-broker="${esc(connection.id)}">Sync now</button>
+        <button class="btn btn-sm" type="button" data-disconnect-broker="${esc(connection.id)}">Disconnect</button>
+      </div>` : `<p class="muted-line">Reconnect with trading access to enable orders and autotrading. Read-only connections still power the Portfolio tab.</p>
+      <div class="asst-actions">
+        <button class="btn btn-sm" type="button" data-sync-broker="${esc(connection.id)}">Sync now</button>
+        <button class="btn btn-sm" type="button" data-disconnect-broker="${esc(connection.id)}">Disconnect</button>
+      </div>`}
+      <p class="fine-print">${connection.last_synced_at ? `Last synced ${esc(timeAgo(connection.last_synced_at))}.` : 'Not synced yet.'} ${connection.last_error ? esc(connection.last_error) : ''}</p>
+    </div>
+  </section>`;
+}
+
+function brokerSettingsHtml() {
+  const snap = state.cloud || { configured: false, signedIn: false };
+  if (!snap.configured) {
+    return `<section class="panel"><div class="panel-body"><p class="muted-line">Broker connections need the cloud account. Add the Supabase configuration first.</p></div></section>`;
+  }
+  if (!snap.signedIn) {
+    return `<section class="panel"><div class="panel-head"><h3>Connect a broker</h3></div><div class="panel-body"><p class="muted-line">Sign in first. Broker credentials are encrypted server-side and are never stored in this browser.</p><div class="asst-actions"><a class="btn btn-sm btn-primary" href="#/settings">Sign in above</a></div></div></section>`;
+  }
+  const connections = snap.connections || [];
+  return `<section class="panel">
+    <div class="panel-head"><h3>Connect a trading platform</h3><span class="panel-meta">Permissions are yours to choose</span></div>
+    <div class="panel-body">
+      <div class="broker-providers">
+        ${Object.values(BROKER_PROVIDERS).map((p) => {
+          const existing = connections.filter((c) => c.provider === p.id);
+          return `<div class="broker-provider">
+            <div class="broker-provider-head"><strong>${esc(p.label)}</strong>${existing.length ? `<span class="broker-pill" data-tone="up">${existing.length} connected</span>` : ''}</div>
+            <p>${esc(p.blurb)}</p>
+            <div class="broker-provider-actions">
+              <button class="btn btn-sm btn-primary" type="button" data-connect-broker="${esc(p.id)}">Connect</button>
+              <a class="btn btn-sm" href="${esc(p.consoleUrl)}" target="_blank" rel="noopener noreferrer">Sign in</a>
+              <a class="text-link" href="${esc(p.docsUrl)}" target="_blank" rel="noopener noreferrer">API docs</a>
+            </div>
+          </div>`;
+        }).join('')}
+      </div>
+      <p class="fine-print">Read access powers Portfolio and makes suggested actions reflect the shares you actually own. Trading access is optional. Full automation is off unless you explicitly turn it on.</p>
+    </div>
+  </section>
+  ${connections.map(brokerConnectionHtml).join('')}
+  <section class="panel">
+    <div class="panel-head"><h3>Trade approvals</h3><span class="panel-meta">${cloud.pendingProposals().length} waiting</span></div>
+    <div class="panel-body"><div id="autotrade-queue">${approvalsHtml(false)}</div></div>
+  </section>`;
+}
+
+function refreshBrokerPanel() {
+  const root = $('#broker-settings');
+  if (!root) return;
+  root.innerHTML = brokerSettingsHtml();
+  mountBrokerSettings();
+}
+
+function mountBrokerSettings() {
+  const root = $('#broker-settings');
+  if (!root) return;
+  root.querySelectorAll('[data-connect-broker]').forEach((btn) => btn.addEventListener('click', () => openBrokerSheet(btn.dataset.connectBroker)));
+  root.querySelectorAll('[data-sync-broker]').forEach((btn) => btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    const original = btn.textContent;
+    btn.textContent = 'Syncing…';
+    try {
+      await cloud.syncBroker(btn.dataset.syncBroker);
+      toast('Broker data refreshed');
+      refreshBrokerPanel();
+    } catch (error) {
+      toast(String(error.message || error).slice(0, 140), 'down');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = original;
+    }
+  }));
+  root.querySelectorAll('[data-disconnect-broker]').forEach((btn) => btn.addEventListener('click', () => {
+    const connection = (state.cloud?.connections || []).find((c) => c.id === btn.dataset.disconnectBroker);
+    openConfirmSheet({
+      title: `Disconnect ${connection?.label || 'broker'}?`,
+      body: 'This removes the encrypted trading keys and cached positions from Finanx. Pending proposals for this broker are also removed. Your broker account is not changed.',
+      confirmLabel: 'Disconnect',
+      tone: 'down',
+      onConfirm: async () => {
+        await cloud.disconnectBroker(btn.dataset.disconnectBroker);
+        toast('Broker disconnected');
+        refreshBrokerPanel();
+      },
+    });
+  }));
+  root.querySelectorAll('[data-auto-mode]').forEach((btn) => btn.addEventListener('click', async () => {
+    const connectionId = btn.dataset.for;
+    const next = btn.dataset.autoMode;
+    const connection = (state.cloud?.connections || []).find((c) => c.id === connectionId);
+    if (!connection || connection.autotrade_mode === next) return;
+    if (next === 'full') {
+      openConfirmSheet({
+        title: 'Turn on full automation?',
+        body: 'Qualifying orders will be placed automatically, without a per-trade approval, within your order size, daily trade, stop-loss, confidence and score limits. The configured AI reviewer must approve every automated order. You can switch this off at any time.',
+        confirmLabel: 'Enable full automation',
+        tone: 'down',
+        onConfirm: async () => {
+          await cloud.updateBrokerPreferences(connectionId, { autotradeMode: next, risk: connection.risk });
+          toast('Full automation enabled');
+          refreshBrokerPanel();
+        },
+      });
+      return;
+    }
+    try {
+      await cloud.updateBrokerPreferences(connectionId, { autotradeMode: next, risk: connection.risk });
+      toast(next === 'ask' ? 'Autotrading will ask first' : 'Autotrading turned off');
+      refreshBrokerPanel();
+    } catch (error) {
+      toast(String(error.message || error).slice(0, 140), 'down');
+    }
+  }));
+  root.querySelectorAll('[data-save-risk]').forEach((btn) => btn.addEventListener('click', async () => {
+    const card = btn.closest('[data-connection]');
+    const connectionId = btn.dataset.saveRisk;
+    const connection = (state.cloud?.connections || []).find((c) => c.id === connectionId);
+    if (!connection || !card) return;
+    btn.disabled = true;
+    try {
+      await cloud.updateBrokerPreferences(connectionId, { autotradeMode: connection.autotrade_mode, risk: readRiskFields(card) });
+      toast('Risk limits saved');
+      refreshBrokerPanel();
+    } catch (error) {
+      toast(String(error.message || error).slice(0, 140), 'down');
+    } finally {
+      btn.disabled = false;
+    }
+  }));
+  mountApprovals();
+}
+
+function openBrokerSheet(providerId) {
+  const provider = brokerProviderDef(providerId);
+  document.querySelector('.sheet-backdrop')?.remove();
+  const wrap = document.createElement('div');
+  wrap.className = 'sheet-backdrop';
+  wrap.innerHTML = `<form class="sheet sheet-wide" role="dialog" aria-modal="true" aria-label="Connect ${esc(provider.label)}" novalidate>
+    <div class="sheet-head">
+      <div><h3>Connect ${esc(provider.label)}</h3><p class="muted-line">${esc(provider.blurb)}</p></div>
+    </div>
+    <div class="field-row">
+      <label class="field"><span>Account</span><select class="select" id="broker-env">${provider.environments.map(([id, label]) => `<option value="${id}">${esc(label)}</option>`).join('')}</select></label>
+      <label class="field"><span>Label</span><input class="input" id="broker-label" type="text" maxlength="48" value="${esc(provider.label)}" /></label>
+    </div>
+    <label class="field"><span>${esc(provider.keyLabel)}</span><input class="input" id="broker-key" type="password" autocomplete="off" spellcheck="false" required /></label>
+    <label class="field"><span>${esc(provider.secretLabel)}</span><input class="input" id="broker-secret" type="password" autocomplete="off" spellcheck="false" required /></label>
+    <div class="broker-grant">
+      <p class="field-label">Permissions</p>
+      ${BROKER_SCOPES.map(([id, label, hint, required]) => `<label class="toggle-row broker-scope">
+        <span class="toggle-copy"><strong>${esc(label)}</strong><small>${esc(hint)}</small></span>
+        <input class="switch" type="checkbox" data-broker-scope="${id}" ${required ? 'checked disabled' : ''} role="switch" />
+      </label>`).join('')}
+    </div>
+    <div id="broker-trade-fields" hidden>
+      <div class="field"><span>Autotrading</span>
+        <div class="segmented" role="group" aria-label="Autotrading mode">
+          ${AUTOTRADE_MODES.map(([id, label]) => `<button type="button" data-sheet-mode="${id}" aria-pressed="${id === 'off'}">${esc(label)}</button>`).join('')}
+        </div>
+      </div>
+      <p class="muted-line" id="sheet-mode-hint">${esc(AUTOTRADE_MODES[0][2])}</p>
+      ${riskFieldsHtml(DEFAULT_RISK)}
+      <label class="toggle-row broker-confirm-full" id="broker-confirm-full" hidden>
+        <span class="toggle-copy"><strong>I understand full automation can place real orders</strong></span>
+        <input class="switch" type="checkbox" id="broker-full-confirm" role="switch" />
+      </label>
+    </div>
+    <p class="fine-print">Credentials are sent over TLS to the broker bridge, encrypted with AES-GCM and never returned to this browser. Revoke the key in ${esc(provider.short)} at any time.</p>
+    <div class="sheet-actions">
+      <a class="btn" href="${esc(provider.consoleUrl)}" target="_blank" rel="noopener noreferrer">Open ${esc(provider.short)}</a>
+      <button class="btn" type="button" data-cancel>Cancel</button>
+      <button class="btn btn-primary" type="submit">Connect</button>
+    </div>
+    <p class="asst-test-result" id="broker-status" role="status" aria-live="polite"></p>
+  </form>`;
+  document.body.appendChild(wrap);
+  const form = wrap.querySelector('form');
+  const close = () => wrap.remove();
+  wrap.addEventListener('click', (e) => { if (e.target === wrap) close(); });
+  form.querySelector('[data-cancel]').addEventListener('click', close);
+  const tradeFields = form.querySelector('#broker-trade-fields');
+  const fullConfirm = form.querySelector('#broker-confirm-full');
+  let mode = 'off';
+  const syncScopes = () => {
+    const trade = form.querySelector('[data-broker-scope="trade"]')?.checked;
+    tradeFields.hidden = !trade;
+    if (!trade) mode = 'off';
+    form.querySelectorAll('[data-sheet-mode]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.sheetMode === mode)));
+    const hint = form.querySelector('#sheet-mode-hint');
+    if (hint) hint.textContent = AUTOTRADE_MODES.find(([id]) => id === mode)?.[2] || '';
+    if (fullConfirm) fullConfirm.hidden = mode !== 'full';
+  };
+  form.querySelectorAll('[data-broker-scope]').forEach((input) => input.addEventListener('change', syncScopes));
+  form.querySelectorAll('[data-sheet-mode]').forEach((btn) => btn.addEventListener('click', () => {
+    mode = btn.dataset.sheetMode;
+    syncScopes();
+  }));
+  syncScopes();
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const status = form.querySelector('#broker-status');
+    const submit = form.querySelector('[type="submit"]');
+    const key = String(form.querySelector('#broker-key')?.value || '').trim();
+    const secret = String(form.querySelector('#broker-secret')?.value || '').trim();
+    const scopes = [...form.querySelectorAll('[data-broker-scope]')].filter((i) => i.checked).map((i) => i.dataset.brokerScope);
+    if (!key || !secret) { status.dataset.tone = 'down'; status.textContent = 'Enter both credentials.'; return; }
+    if (mode === 'full' && !form.querySelector('#broker-full-confirm')?.checked) {
+      status.dataset.tone = 'down';
+      status.textContent = 'Confirm that full automation can place real orders.';
+      return;
+    }
+    submit.disabled = true;
+    status.dataset.tone = '';
+    status.textContent = 'Verifying with the broker…';
+    try {
+      await cloud.connectBroker({
+        provider: providerId,
+        environment: form.querySelector('#broker-env')?.value || 'live',
+        label: String(form.querySelector('#broker-label')?.value || provider.label).trim(),
+        key,
+        secret,
+        scopes,
+        autotradeMode: scopes.includes('trade') ? mode : 'off',
+        risk: readRiskFields(form),
+      });
+      close();
+      toast(`${provider.short} connected`);
+      refreshBrokerPanel();
+    } catch (error) {
+      status.dataset.tone = 'down';
+      status.textContent = String(error.message || error).slice(0, 220);
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  setTimeout(() => form.querySelector('#broker-key')?.focus(), 40);
+}
+
+function openConfirmSheet({ title, body, confirmLabel = 'Confirm', tone = '', onConfirm }) {
+  document.querySelector('.sheet-backdrop')?.remove();
+  const wrap = document.createElement('div');
+  wrap.className = 'sheet-backdrop';
+  wrap.innerHTML = `<div class="sheet confirm-sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <h3>${esc(title)}</h3>
+    <p class="confirm-copy">${esc(body)}</p>
+    <p class="asst-test-result" id="confirm-status" role="status" aria-live="polite"></p>
+    <div class="sheet-actions">
+      <button class="btn" type="button" data-cancel>Cancel</button>
+      <button class="btn btn-primary" type="button" data-confirm ${tone === 'down' ? 'data-tone="down"' : ''}>${esc(confirmLabel)}</button>
+    </div>
+  </div>`;
+  document.body.appendChild(wrap);
+  const close = () => wrap.remove();
+  wrap.addEventListener('click', (e) => { if (e.target === wrap) close(); });
+  wrap.querySelector('[data-cancel]').addEventListener('click', close);
+  wrap.querySelector('[data-confirm]').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const status = wrap.querySelector('#confirm-status');
+    btn.disabled = true;
+    status.dataset.tone = '';
+    status.textContent = 'Working…';
+    try {
+      await onConfirm();
+      close();
+    } catch (error) {
+      status.dataset.tone = 'down';
+      status.textContent = String(error.message || error).slice(0, 220);
+      btn.disabled = false;
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Trade approvals                                                    */
+/* ------------------------------------------------------------------ */
+
+function approvalsHtml(showHead = true) {
+  const pending = cloud.pendingProposals();
+  if (!pending.length) return '';
+  return `<div class="approval-block">
+    ${showHead ? `<div class="approval-block-head"><h4>Trade approvals</h4><span>${pending.length} waiting</span></div>` : ''}
+    ${pending.map((p) => {
+      const connection = (state.cloud?.connections || []).find((c) => c.id === p.connection_id);
+      const review = p.ai_review;
+      return `<article class="approval" data-proposal="${esc(p.id)}">
+        <div class="approval-head">
+          <a class="ticker-link" href="#/stock/${esc(p.symbol)}">${esc(p.symbol)}</a>
+          <span class="broker-pill" data-tone="${p.side === 'buy' ? 'up' : 'down'}">${esc(p.side.toUpperCase())} ${esc(String(+p.quantity))}</span>
+          <span class="approval-source">${esc(connection?.label || 'Broker')}</span>
+        </div>
+        <p class="approval-reason">${esc(p.rationale || '')}</p>
+        <div class="approval-meta">
+          ${Number.isFinite(Number(p.stop_price)) ? `<span>Stop $${fmtPrice(Number(p.stop_price))}</span>` : ''}
+          <span>${esc(String(p.time_horizon || 21))}-day horizon</span>
+          ${Number.isFinite(Number(p.confidence)) ? `<span>Confidence ${Math.round(Number(p.confidence))}%</span>` : ''}
+          ${Number.isFinite(Number(p.score)) ? `<span>Score ${Math.round(Number(p.score))}</span>` : ''}
+          ${p.sector ? `<span>${esc(p.sector)}</span>` : ''}
+        </div>
+        ${review?.decision ? `<p class="approval-review" data-tone="${review.decision === 'approve' ? 'up' : 'down'}">AI ${review.decision === 'approve' ? 'approved' : 'rejected'}${review.reason ? ` · ${esc(review.reason)}` : ''}${Number.isFinite(Number(review.confidence)) ? ` · ${Math.round(Number(review.confidence))}%` : ''}</p>` : ''}
+        <div class="approval-actions">
+          <button class="btn btn-sm btn-primary" type="button" data-approve="${esc(p.id)}">Approve and place</button>
+          <button class="btn btn-sm" type="button" data-reject="${esc(p.id)}">Dismiss</button>
+          <a class="text-link" href="#/stock/${esc(p.symbol)}">Open ${esc(p.symbol)}</a>
+        </div>
+      </article>`;
+    }).join('')}
+  </div>`;
+}
+
+function refreshApprovals() {
+  ['#approval-body', '#autotrade-queue'].forEach((selector) => {
+    const el = $(selector);
+    if (!el) return;
+    const html = approvalsHtml();
+    if (html) patch(el, html);
+    else el.innerHTML = '';
+  });
+  mountApprovals();
+}
+
+function mountApprovals() {
+  $$('[data-approve]').forEach((btn) => {
+    if (btn.dataset.bound === '1') return;
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', () => {
+      const proposal = cloud.pendingProposals().find((p) => p.id === btn.dataset.approve);
+      if (!proposal) return;
+      openConfirmSheet({
+        title: `Place ${proposal.side} order for ${proposal.symbol}?`,
+        body: `${proposal.quantity} ${Number(proposal.quantity) === 1 ? 'share' : 'shares'} at market${Number.isFinite(Number(proposal.stop_price)) ? `, protective stop at $${fmtPrice(Number(proposal.stop_price))}` : ''}. This sends a live order to ${(state.cloud?.connections || []).find((c) => c.id === proposal.connection_id)?.label || 'your broker'}.`,
+        confirmLabel: 'Place order',
+        tone: 'down',
+        onConfirm: async () => {
+          const result = await cloud.executeProposal(proposal.id);
+          toast(`Order sent for ${proposal.symbol}`);
+          if (result?.warning) toast(result.warning.slice(0, 160), 'default');
+          refreshApprovals();
+        },
+      });
+    });
+  });
+  $$('[data-reject]').forEach((btn) => {
+    if (btn.dataset.bound === '1') return;
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        await cloud.deleteProposal(btn.dataset.reject);
+        toast('Trade proposal dismissed');
+        refreshApprovals();
+      } catch (error) {
+        toast(String(error.message || error).slice(0, 140), 'down');
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
+async function reviewTradePlan(plan) {
+  if (!hasAssistant()) return null;
+  const s = stock(plan.symbol);
+  const a = analysis(plan.symbol);
+  if (!s || !a) return null;
+  const connection = (state.cloud?.connections || []).find((c) => c.id === plan.connection_id);
+  const position = brokerPositionFor(state.cloud?.positions || [], plan.connection_id, plan.symbol);
+  const context = {
+    notional: planNotional(plan, s.price),
+    history: {
+      ret1m: s.ret1m,
+      ret3m: s.ret3m,
+      ret1y: s.ret1y,
+      rsi: a.indicators?.rsi,
+      volatility: a.indicators?.volatility,
+      atrPct: a.indicators?.atrPct,
+      signal: a.signal,
+    },
+    portfolio: {
+      broker: connection?.label,
+      accountValue: accountOf(connection).equity,
+      buyingPower: accountOf(connection).buyingPower,
+      positionQuantity: position?.quantity || 0,
+      autotradeMode: connection?.autotrade_mode,
+    },
+    newsTone: newsTone(plan.symbol, s.name),
+  };
+  try {
+    const text = await askZai({ messages: tradeReviewMessages(plan, context), timeout: 30000, thinking: 'off' });
+    return parseTradeReview(text);
+  } catch { return null; }
+}
+
+function openQueueSheet(plan) {
+  const s = stock(plan.symbol);
+  if (!s) return;
+  document.querySelector('.sheet-backdrop')?.remove();
+  const wrap = document.createElement('div');
+  wrap.className = 'sheet-backdrop';
+  wrap.innerHTML = `<div class="sheet sheet-wide" role="dialog" aria-modal="true" aria-label="Queue trade ${esc(plan.symbol)}">
+    <div class="sheet-head"><div><h3>${esc(plan.side === 'buy' ? 'Buy' : 'Sell')} ${esc(String(plan.quantity))} ${esc(plan.symbol)}</h3><p class="muted-line">${esc(s.name)} · $${fmtPrice(s.price)} · ${esc(plan.label)}</p></div></div>
+    <div class="plan-grid">
+      <div><span>Order</span><strong>Market · ${esc(plan.side)}</strong></div>
+      <div><span>Notional</span><strong class="num">${moneyOf(planNotional(plan, s.price), accountOf((state.cloud?.connections || []).find((c) => c.id === plan.connection_id)).currency)}</strong></div>
+      ${plan.stop_price ? `<div><span>Stop loss</span><strong class="num">$${fmtPrice(plan.stop_price)}</strong></div>` : ''}
+      ${plan.take_profit ? `<div><span>Forecast target</span><strong class="num">$${fmtPrice(plan.take_profit)}</strong></div>` : ''}
+      <div><span>Horizon</span><strong>${plan.time_horizon} days</strong></div>
+      <div><span>Confidence</span><strong>${Math.round(plan.confidence || 0)}%</strong></div>
+      <div><span>Score</span><strong>${Math.round(plan.score || 0)}</strong></div>
+    </div>
+    <p class="approval-reason">${esc(plan.rationale)}</p>
+    <p class="asst-test-result" id="queue-status" role="status" aria-live="polite"></p>
+    <div class="sheet-actions">
+      <button class="btn" type="button" data-cancel>Cancel</button>
+      <button class="btn btn-primary" type="button" data-queue>Queue for approval</button>
+    </div>
+  </div>`;
+  document.body.appendChild(wrap);
+  const close = () => wrap.remove();
+  wrap.addEventListener('click', (e) => { if (e.target === wrap) close(); });
+  wrap.querySelector('[data-cancel]').addEventListener('click', close);
+  wrap.querySelector('[data-queue]').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const status = wrap.querySelector('#queue-status');
+    btn.disabled = true;
+    status.dataset.tone = '';
+    status.textContent = hasAssistant() ? 'Asking the AI reviewer…' : 'Building the proposal…';
+    try {
+      const review = await reviewTradePlan(plan);
+      await cloud.createProposal({ ...plan, ai_review: review });
+      close();
+      toast(`${plan.symbol} trade queued for approval`);
+      refreshApprovals();
+    } catch (error) {
+      status.dataset.tone = 'down';
+      status.textContent = String(error.message || error).slice(0, 200);
+      btn.disabled = false;
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Autotrading engine                                                 */
+/* ------------------------------------------------------------------ */
+
+function scheduleAutotrade() {
+  if (!state.cloud?.signedIn) {
+    clearInterval(state.autotradeTimer);
+    state.autotradeTimer = null;
+    return;
+  }
+  if (state.autotradeTimer) return;
+  setTimeout(runAutotrade, 6000);
+  state.autotradeTimer = setInterval(runAutotrade, 15 * 60 * 1000);
+}
+
+function proposalsTodayFor(connectionId) {
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  return (state.cloud?.proposals || []).filter((p) => p.connection_id === connectionId
+    && ['pending', 'submitted', 'filled'].includes(p.status)
+    && new Date(p.created_at).getTime() >= start.getTime()).length;
+}
+
+async function runAutotrade() {
+  if (state.autotradeBusy || !state.index || !state.cloud?.signedIn) return;
+  if (!marketSession().open) return;
+  const connections = cloud.tradingConnections().filter((c) => c.status === 'connected' && ['ask', 'full'].includes(c.autotrade_mode));
+  if (!connections.length) return;
+  state.autotradeBusy = true;
+  try {
+    const rows = suggestActions({
+      stocks: state.index.stocks,
+      analysisOf: analysis,
+      newsItems: newsItems(),
+      watch: [...state.watch],
+      limit: 4,
+      positionMap: positionsMap(state.cloud?.positions || []),
+    });
+    for (const connection of connections) {
+      const risk = riskOf(connection);
+      if (proposalsTodayFor(connection.id) >= Number(risk.maxDailyTrades || DEFAULT_RISK.maxDailyTrades)) continue;
+      const account = accountOf(connection);
+      for (const suggestion of rows) {
+        if (state.cloud?.proposals?.some((p) => p.symbol === suggestion.symbol
+          && p.connection_id === connection.id
+          && Date.now() - new Date(p.created_at).getTime() < 24 * 60 * 60 * 1000)) continue;
+        const plan = buildTradePlan({
+          suggestion,
+          stock: stock(suggestion.symbol),
+          analysis: analysis(suggestion.symbol),
+          connection,
+          brokerPosition: brokerPositionFor(state.cloud?.positions || [], connection.id, suggestion.symbol),
+          buyingPower: account.buyingPower,
+        });
+        if (!plan) continue;
+        if (Number.isFinite(plan.confidence) && plan.confidence < Number(risk.minConfidence)) continue;
+        if (Number.isFinite(plan.score) && plan.score < Number(risk.minScore)) continue;
+        const review = await reviewTradePlan(plan);
+        if (connection.autotrade_mode === 'full') {
+          // Full automation only proceeds with an explicit AI approval. If the
+          // reviewer is unavailable, the order waits rather than guessing.
+          if (review?.decision !== 'approve') continue;
+        }
+        const created = await cloud.createProposal({ ...plan, ai_review: review });
+        if (connection.autotrade_mode === 'full' && created?.id) {
+          try {
+            await cloud.executeProposal(created.id);
+            toast(`Automated order sent for ${plan.symbol}`);
+          } catch (error) {
+            toast(`Automated ${plan.symbol} order failed: ${String(error.message || error).slice(0, 100)}`, 'down');
+          }
+        } else {
+          toast(`${plan.symbol} trade queued for approval`);
+        }
+        refreshApprovals();
+        break; // one new proposal per connection per review cycle
+      }
+    }
+  } catch { /* a background review must never break the app */ }
+  finally { state.autotradeBusy = false; }
+}
+
 function viewSettings() {
   const theme = currentTheme();
   return `
@@ -1611,6 +2647,8 @@ function viewSettings() {
       </div>
     </div>
 
+
+    ${sectionHtml('account', { title: 'Account' }, `<div id="account-panel">${accountPanelHtml()}</div>`)}
 
     ${sectionHtml('appearance', { title: 'Appearance' }, `
     <section class="panel">
@@ -1633,6 +2671,8 @@ function viewSettings() {
     </section>`)}
 
     ${sectionHtml('assistant', { title: 'Assistant' }, `<div class="asst-settings" id="asst-settings">${assistantSettingsHtml()}</div>`)}
+
+    ${sectionHtml('brokers', { title: 'Brokers and autotrading' }, `<div id="broker-settings">${brokerSettingsHtml()}</div>`)}
 
     ${sectionHtml('cache', { title: 'Cached forecasts' }, `
     <section class="panel">
@@ -1780,13 +2820,14 @@ function mountAssistantSettings() {
       : hasAssistant() ? `Connected to ${def.short} · ${activeModel()}`
         : def.builtin ? 'Model answers are unavailable in this build' : 'Add a key to turn on model answers';
   };
-  const afterChange = () => { savePrefs(prefs); status(); };
+  const afterChange = () => { savePrefs(prefs); status(); queueCloudPreferences({ assistant: assistantCloudPrefs() }); };
 
   root.addEventListener('change', (e) => {
     const t = e.target;
     if (t.id === 'asst-provider') {
       prefs.provider = t.value;
       savePrefs(prefs);
+      queueCloudPreferences({ assistant: assistantCloudPrefs() });
       redraw();
       return;
     }
@@ -1820,6 +2861,7 @@ function mountAssistantSettings() {
       prefs.style = style.dataset.style;
       $$('[data-style]', root).forEach((b) => b.setAttribute('aria-pressed', String(b === style)));
       savePrefs(prefs);
+      queueCloudPreferences({ assistant: assistantCloudPrefs() });
       return;
     }
     if (e.target.closest('#asst-key-clear')) {
@@ -1842,6 +2884,7 @@ function mountAssistantSettings() {
       Object.assign(prefs, fresh);
       setPersist(true);
       savePrefs(prefs);
+      queueCloudPreferences({ assistant: assistantCloudPrefs() });
       redraw();
       toast('Assistant settings reset');
       return;
@@ -1954,6 +2997,7 @@ async function loadCacheRows() {
   }
   if (state.route.name === 'settings') renderCacheTable({ preview: true });
   else if (state.route.name === 'cached') renderCacheTable();
+  maybeUploadCloudCache();
 }
 
 function mountSettings() {
@@ -1962,6 +3006,7 @@ function mountSettings() {
       const next = btn.dataset.themeSet;
       if (next === currentTheme()) return;
       applyTheme(next);
+      queueCloudPreferences({ theme: next });
     });
   });
 
@@ -1970,6 +3015,7 @@ function mountSettings() {
       const next = btn.dataset.cardSet;
       if (next === currentCardStyle()) return;
       applyCardStyle(next);
+      queueCloudPreferences({ cards: next });
       toast(next === 'compact' ? 'Compact stock cards' : 'Standard stock cards');
     });
   });
@@ -1981,7 +3027,10 @@ function mountSettings() {
     toast('Cached forecasts cleared from this device');
   });
 
+  mountAccountPanel();
+  mountBrokerSettings();
   mountAssistantSettings();
+  mountApprovals();
   loadCacheRows();
   clearInterval(state.cacheTimer);
   state.cacheTimer = setInterval(loadCacheRows, 20000);
@@ -2255,21 +3304,11 @@ async function mountBacktestChart(containerId, symbol) {
   state.charts.push(chart);
 }
 
-const PAGE_LABELS = { watchlist: 'Watchlist', discover: 'Discover', assistant: 'Assistant', news: 'News', settings: 'Settings' };
+const PAGE_LABELS = { watchlist: 'Watchlist', portfolio: 'Portfolio', discover: 'Discover', assistant: 'Assistant', news: 'News', settings: 'Settings' };
 
 function trackVisit(route) {
   if (route.name === 'stock') pushRecent({ type: 'stock', id: route.param });
   else if (PAGE_LABELS[route.name]) pushRecent({ type: 'page', id: route.name, label: PAGE_LABELS[route.name], href: `#/${route.name}` });
-}
-
-function bindTrades() {
-  document.addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-trade]');
-    if (!btn) return;
-    e.preventDefault();
-    e.stopPropagation();
-    openTradeSheet(btn.dataset.trade, btn.dataset.kind || null, Number(btn.dataset.fraction) || null);
-  }, true);
 }
 
 function mountView() {
@@ -2314,6 +3353,10 @@ function mountView() {
   if (route.name === 'watchlist') {
     bindStars();
     mountWatchlist();
+  }
+
+  if (route.name === 'portfolio') {
+    mountPortfolio();
   }
 
   if (route.name === 'settings') {

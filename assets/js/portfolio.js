@@ -167,8 +167,10 @@ function peakInfo(a, price) {
  * Turn the forecast, the position and the news tone into plain actions.
  * Several can be returned and a sell can be a fraction of the shares.
  */
-export function suggestActions({ stocks, analysisOf, newsItems, watch, limit = 3 }) {
-  const held = positions();
+export function suggestActions({ stocks, analysisOf, newsItems, watch, limit = 3, positionMap = null }) {
+  // With a broker connected the caller supplies real positions. Without one
+  // the list is buy-only, because the app no longer records pretend holdings.
+  const held = positionMap instanceof Map ? positionMap : positions();
   const byIndex = new Map(stocks.map((s) => [s.symbol, s]));
   const out = [];
 

@@ -136,7 +136,11 @@ export async function readForecast(symbol) {
 }
 
 export async function writeForecast(symbol, result, price) {
-  const entry = record(symbol, result, price);
+  // A cloud restore carries the original save and expiry times, so accept it
+  // as an entry-shaped third argument rather than resetting its age.
+  const entry = price && typeof price === 'object'
+    ? { ...record(symbol, result, price.price), ...price, symbol, result }
+    : record(symbol, result, price);
   memory.set(symbol, entry);
   if (memoryOnly) return entry;
   await withStore('readwrite', (store) => store.put(entry));
