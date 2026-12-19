@@ -2,8 +2,9 @@
  * Broker presentation and trade planning.
  *
  * A plan is deterministic: actual broker position, model forecast, confidence,
- * score, sector, volatility and a hard stop. The optional AI reviewer only
- * sees that plan and can approve or reject it; it never invents a size.
+ * score, sector, volatility and a hard stop. A local rules engine then
+ * reviews that plan in microseconds (no network, no language model) and either
+ * approves or rejects it with a plain reason.
  */
 
 export const BROKER_PROVIDERS = {
@@ -46,9 +47,9 @@ export const DEFAULT_RISK = {
 };
 
 export const AUTOTRADE_MODES = [
-  ['off', 'Off', 'No automatic proposals. You can still review a suggestion yourself.'],
-  ['ask', 'Ask first', 'Build the trade and queue it for your approval.'],
-  ['full', 'Full automation', 'Place qualifying orders automatically within the limits below.'],
+  ['off', 'Off', 'The engine stays idle. Nothing is proposed or placed.'],
+  ['ask', 'Ask first', 'A pop-up appears the moment a trade qualifies. Approve and it is placed instantly.'],
+  ['full', 'Full automation', 'The engine places every qualifying order itself and tells you with a pop-up.'],
 ];
 
 export function providerDef(id) {
@@ -209,52 +210,94 @@ export function planNotional(plan, price) {
   return plan.quantity * price;
 }
 
-export function tradeReviewMessages(plan, context = {}) {
-  const payload = {
-    symbol: plan.symbol,
-    side: plan.side,
-    quantity: plan.quantity,
-    notional: context.notional,
-    stopPrice: plan.stop_price,
-    takeProfit: plan.take_profit,
-    horizonDays: plan.time_horizon,
-    forecast21: plan.forecast21,
-    confidence: plan.confidence,
-    score: plan.score,
-    sector: plan.sector,
-    label: plan.label,
-    rationale: plan.rationale,
-    history: context.history || {},
-    portfolio: context.portfolio || {},
-    newsTone: context.newsTone || null,
-  };
-  return [
-    {
-      role: 'system',
-      content: 'You are the risk reviewer for a personal investing app. Judge only the supplied trade plan. Be conservative. Reject a plan if the forecast, confidence, score, stop loss, position size or portfolio concentration does not justify it. Reply with JSON only, no markdown: {"decision":"approve" or "reject","confidence":0-100,"reason":"one short sentence"}. This is not financial advice.',
-    },
-    {
-      role: 'user',
-      content: `Review this proposed order and return the JSON:\n${JSON.stringify(payload).slice(0, 6000)}`,
-    },
-  ];
-}
+/**
+ * Local risk engine. Every check is deterministic and runs on device, so a
+ * decision is instant. Hard failures reject the trade; soft checks lower the
+ * engine confidence that is shown to the user.
+ *
+ * ctx: { stock, analysis, connection, positions, tone, tradesToday, equity }
+ */
+export function reviewTrade(plan, ctx = {}) {
+  const { stock, analysis, connection, positions = [], tone = null, tradesToday = 0 } = ctx;
+  const risk = riskOf(connection);
+  const account = accountOf(connection);
+  const ind = analysis?.indicators || {};
+  const price = Number(stock?.price);
+  const notional = Number.isFinite(price) ? plan.quantity * price : null;
+  const equity = Number.isFinite(account.equity) && account.equity > 0
+    ? account.equity
+    : positions.reduce((t, p) => t + (Number(p.market_value) || 0), 0) + (account.cash || 0);
+  const checks = [];
+  let hard = null;
+  let softPenalty = 0;
+  const hardFail = (name, reason) => { checks.push({ name, ok: false }); if (!hard) hard = reason; };
+  const soft = (name, ok, penalty, note) => { checks.push({ name, ok }); if (!ok) { softPenalty += penalty; return note; } return ''; };
+  const notes = [];
 
-export function parseTradeReview(text) {
-  const raw = String(text || '');
-  const match = raw.match(/\{[\s\S]*?\}/);
-  if (!match) return null;
-  try {
-    const parsed = JSON.parse(match[0]);
-    const decision = String(parsed.decision || '').toLowerCase();
-    if (decision !== 'approve' && decision !== 'reject') return null;
-    return {
-      decision,
-      confidence: Number.isFinite(Number(parsed.confidence)) ? Math.max(0, Math.min(100, Number(parsed.confidence))) : null,
-      reason: String(parsed.reason || '').slice(0, 240),
-      at: Date.now(),
-    };
-  } catch {
-    return null;
+  if (!Number.isFinite(price) || price <= 0 || !analysis) {
+    return { decision: 'reject', confidence: 0, reason: 'No fresh forecast for this stock yet.', checks, at: Date.now() };
   }
+  if (tradesToday >= Number(risk.maxDailyTrades)) hardFail('daily limit', 'Daily trade limit reached.');
+  if (plan.side === 'buy') {
+    if (Number.isFinite(plan.confidence) && plan.confidence < risk.minConfidence) hardFail('confidence', `Confidence ${Math.round(plan.confidence)}% is under your ${risk.minConfidence}% floor.`);
+    if (Number.isFinite(plan.score) && plan.score < risk.minScore) hardFail('score', `Score ${Math.round(plan.score)} is under your ${risk.minScore} floor.`);
+    if (!(plan.forecast21 > 0.015)) hardFail('forecast', 'Forecast upside is too small to cover costs.');
+    if (notional > risk.maxOrder * 1.02) hardFail('size', 'Order is larger than your per-order limit.');
+    if (Number.isFinite(account.buyingPower) && notional > account.buyingPower) hardFail('cash', 'Not enough buying power.');
+    if (equity > 0) {
+      const held = positions.find((p) => String(p.symbol).toUpperCase() === plan.symbol);
+      const heldValue = Number(held?.market_value) || (Number(held?.quantity) || 0) * price;
+      const after = (heldValue + notional) / equity;
+      if (after > 0.25) hardFail('concentration', `This would make ${plan.symbol} ${Math.round(after * 100)}% of the account.`);
+      if (plan.sector) {
+        const sectorValue = positions.reduce((t, p) => t + (p.sector === plan.sector ? Number(p.market_value) || 0 : 0), 0);
+        const sectorAfter = (sectorValue + notional) / equity;
+        const n = soft('sector', sectorAfter <= 0.45, 12, `${plan.sector} would be ${Math.round(sectorAfter * 100)}% of the account.`);
+        if (n) notes.push(n);
+      }
+    }
+    if (Number.isFinite(ind.rsi)) {
+      const n = soft('momentum', ind.rsi < 78, 14, `RSI ${Math.round(ind.rsi)} is stretched.`);
+      if (n) notes.push(n);
+    }
+    if (Number.isFinite(ind.atrPct)) {
+      const stopPct = risk.stopLossPct / 100;
+      if (ind.atrPct * 2 > stopPct) {
+        const n = soft('stop room', false, 12, 'Daily swings are wide for this stop.');
+        if (n) notes.push(n);
+      } else checks.push({ name: 'stop room', ok: true });
+    }
+    if (Number.isFinite(ind.volatility)) {
+      const n = soft('volatility', ind.volatility < 1.1, 10, 'Very volatile.');
+      if (n) notes.push(n);
+    }
+    if (tone && tone.n >= 2) {
+      if (tone.score < -0.35) hardFail('news', 'Recent headlines lean clearly negative.');
+      else checks.push({ name: 'news', ok: tone.score > -0.1 });
+    }
+    if (ind.sma50 && price < ind.sma50 * 0.94) {
+      const n = soft('trend', false, 10, 'Trading well under its 50-day average.');
+      if (n) notes.push(n);
+    }
+  } else {
+    const held = positions.find((p) => String(p.symbol).toUpperCase() === plan.symbol);
+    if (!held || !(Number(held.quantity) > 0)) hardFail('holding', 'No shares held to sell.');
+    else if (plan.quantity > Number(held.quantity) + 1e-6) hardFail('holding', 'Sell size is larger than the holding.');
+  }
+
+  if (hard) return { decision: 'reject', confidence: 0, reason: hard, checks, at: Date.now() };
+  const base = plan.side === 'buy'
+    ? 55 + Math.min(25, (Number(plan.score) || 60) - risk.minScore) + Math.min(15, ((Number(plan.confidence) || 60) - risk.minConfidence) / 2)
+    : 80;
+  const confidence = Math.max(1, Math.min(99, Math.round(base - softPenalty)));
+  const approve = confidence >= 50;
+  return {
+    decision: approve ? 'approve' : 'reject',
+    confidence,
+    reason: approve
+      ? (notes[0] ? `Approved with a caution. ${notes[0]}` : 'Passed every risk check.')
+      : (notes.join(' ') || 'Too many soft warnings.'),
+    checks,
+    at: Date.now(),
+  };
 }

@@ -24,7 +24,7 @@ import { cloud, subscribeCloud } from './cloud.js';
 import {
   BROKER_PROVIDERS, BROKER_SCOPES, AUTOTRADE_MODES, DEFAULT_RISK,
   providerDef as brokerProviderDef, accountOf, positionsMap, brokerPositionFor, buildTradePlan,
-  tradeReviewMessages, parseTradeReview, riskOf, planNotional,
+  reviewTrade, riskOf, planNotional,
 } from './broker.js';
 
 /* Assistant connection: the included Z.AI keys, or the visitor's own key for
@@ -765,12 +765,6 @@ window.addEventListener('hashchange', () => {
 
 document.addEventListener('click', (e) => {
   if (e.target.closest('[data-open-search]')) openSearch();
-  const propose = e.target.closest('[data-propose]');
-  if (propose) {
-    e.preventDefault();
-    const plan = state.tradePlans.get(`${propose.dataset.propose}:${propose.dataset.side || 'buy'}`);
-    if (plan) openQueueSheet(plan);
-  }
 });
 
 /* Keep the chat viewport sized to the screen as the browser chrome moves. */
@@ -1134,7 +1128,6 @@ function suggestionsHtml() {
       <div class="sg-head">
         <a class="ticker-link sg-sym" href="#/stock/${esc(x.symbol)}">${esc(x.symbol)}</a>
         <span class="sg-label" data-tone="${x.tone}">${esc(x.label)}</span>
-        ${plan ? `<button class="sg-rec" type="button" data-propose="${esc(plan.symbol)}" data-side="${esc(plan.side)}">Queue trade</button>` : ''}
       </div>
       <p class="sg-text">${esc(x.text)}</p>
       ${plan ? `<p class="sg-plan">${plan.quantity} ${plan.quantity === 1 ? 'share' : 'shares'} at market${plan.side === 'buy' ? ` · stop $${fmtPrice(plan.stop_price)}` : ''} · 21-day horizon · ${Math.round(plan.confidence || 0)}% confidence</p>` : ''}
@@ -1707,6 +1700,63 @@ function portfolioPositionRows(connectionId) {
   }).join('');
 }
 
+const PIE_COLORS = ['#4f8cff', '#43d39e', '#f5b94a', '#b57cff', '#ff6b7e', '#3fd0d9', '#ff9e5e', '#9ab86a', '#8b93a7'];
+
+function holdingValue(p) {
+  const s = stock(p.symbol);
+  const qty = Number(p.quantity);
+  if (Number.isFinite(Number(p.market_value))) return Number(p.market_value);
+  const price = Number.isFinite(Number(p.current_price)) ? Number(p.current_price) : s?.price;
+  return Number.isFinite(price) && Number.isFinite(qty) ? price * qty : 0;
+}
+
+/** Donut of holdings (and cash) with a legend, built as plain SVG. */
+function allocationHtml(slices, currency, total) {
+  const size = 200;
+  const r = 78;
+  const c = 2 * Math.PI * r;
+  let offset = 0;
+  const arcs = slices.map((sl, i) => {
+    const frac = total > 0 ? sl.value / total : 0;
+    const len = Math.max(0, frac * c - (slices.length > 1 ? 2 : 0));
+    const arc = `<circle class="pie-arc" cx="100" cy="100" r="${r}" fill="none" stroke="${PIE_COLORS[i % PIE_COLORS.length]}" stroke-width="26" stroke-dasharray="${len.toFixed(2)} ${(c - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 100 100)" data-i="${i}"><title>${esc(sl.label)} ${(frac * 100).toFixed(1)}%</title></circle>`;
+    offset += frac * c;
+    return arc;
+  }).join('');
+  return `<div class="alloc">
+    <div class="pie" role="img" aria-label="Portfolio allocation">
+      <svg viewBox="0 0 ${size} ${size}"><circle cx="100" cy="100" r="${r}" fill="none" stroke="var(--faint-2)" stroke-width="26" />${arcs}</svg>
+      <div class="pie-center"><span>${slices.length} ${slices.length === 1 ? 'slice' : 'slices'}</span><strong>${moneyOf(total, currency)}</strong></div>
+    </div>
+    <ul class="pie-legend">${slices.map((sl, i) => `<li data-i="${i}">
+      <i style="background:${PIE_COLORS[i % PIE_COLORS.length]}"></i>
+      <span class="pl-name">${sl.href ? `<a class="ticker-link" href="${sl.href}">${esc(sl.label)}</a>` : esc(sl.label)}</span>
+      <span class="pl-pct">${total > 0 ? ((sl.value / total) * 100).toFixed(1) : '0.0'}%</span>
+      <span class="pl-val">${moneyOf(sl.value, currency)}</span>
+    </li>`).join('')}</ul>
+  </div>`;
+}
+
+function portfolioSlices(connections, currency) {
+  const map = new Map();
+  let cash = 0;
+  for (const c of connections) {
+    const a = accountOf(c);
+    if (a.currency !== currency) continue;
+    if ((c.scopes || []).includes('read_account') && Number.isFinite(a.cash) && a.cash > 0) cash += a.cash;
+    for (const p of cloud.positionsFor(c.id)) {
+      const v = holdingValue(p);
+      if (v > 0) map.set(p.symbol, (map.get(p.symbol) || 0) + v);
+    }
+  }
+  const rows = [...map.entries()].map(([symbol, value]) => ({ label: symbol, value, href: `#/stock/${encodeURIComponent(symbol)}` })).sort((x, y) => y.value - x.value);
+  const top = rows.slice(0, 7);
+  const rest = rows.slice(7).reduce((t, r) => t + r.value, 0);
+  if (rest > 0) top.push({ label: `${rows.length - 7} others`, value: rest });
+  if (cash > 0) top.push({ label: 'Cash', value: cash });
+  return top;
+}
+
 function portfolioAccountHtml(connection) {
   const account = accountOf(connection);
   const def = brokerProviderDef(connection.provider);
@@ -1714,10 +1764,11 @@ function portfolioAccountHtml(connection) {
   const summary = connection.account_summary || {};
   const currency = account.currency;
   const canMoney = (connection.scopes || []).includes('read_account');
-  return `<section class="portfolio-account">
-    <div class="portfolio-account-head">
-      <div><h3>${esc(connection.label || def.label)}</h3><p class="muted-line">${esc(def.short)} · ${esc(connection.environment === 'paper' ? 'Paper account' : 'Live account')} · ${positions.length} ${positions.length === 1 ? 'position' : 'positions'}</p></div>
-      <span class="broker-pill" data-tone="${connection.status === 'error' ? 'down' : 'up'}">${esc(connection.status === 'error' ? 'Sync issue' : 'Connected')}</span>
+  const mode = connection.autotrade_mode || 'off';
+  return `<section class="panel portfolio-account">
+    <div class="panel-head">
+      <h3>${esc(connection.label || def.label)}</h3>
+      <span class="panel-meta">${esc(def.short)} · ${esc(connection.environment === 'paper' ? 'Paper' : 'Live')} · ${positions.length} ${positions.length === 1 ? 'position' : 'positions'}${(connection.scopes || []).includes('trade') ? ` · Engine ${esc(AUTOTRADE_MODES.find(([id]) => id === mode)?.[1] || 'Off')}` : ''}</span>
     </div>
     ${canMoney ? `<dl class="stat-grid portfolio-stats">
       <div class="stat"><dt>Account value</dt><dd>${moneyOf(account.equity, currency)}</dd></div>
@@ -1740,13 +1791,25 @@ function portfolioAccountHtml(connection) {
   </section>`;
 }
 
+function recentTradesHtml() {
+  const rows = (state.cloud?.proposals || []).filter((p) => ['submitted', 'filled', 'failed', 'rejected'].includes(p.status)).slice(0, 8);
+  if (!rows.length) return '<p class="muted-line">No trades yet. When the engine acts, each order is listed here.</p>';
+  return `<ul class="trade-feed">${rows.map((p) => `<li>
+    <span class="broker-pill" data-tone="${p.side === 'buy' ? 'up' : 'down'}">${esc(String(p.side).toUpperCase())}</span>
+    <a class="ticker-link" href="#/stock/${esc(p.symbol)}">${esc(p.symbol)}</a>
+    <span class="tf-qty">${esc(String(+Number(p.quantity).toFixed(4)))} shares</span>
+    <span class="tf-status">${esc(p.status)}</span>
+    <span class="tf-time">${esc(timeAgo(p.created_at))}</span>
+  </li>`).join('')}</ul>`;
+}
+
 function viewPortfolio() {
   if (!state.cloud?.signedIn) {
-    return `<div class="view"><h1>Portfolio</h1>${signedOutPanelHtml('Connect your brokerage to see your real portfolio.', 'Sign in, then connect Trading 212 or Alpaca with read access to stocks and shares bought.')}</div>`;
+    return `<div class="view portfolio-view"><h1>Portfolio</h1>${signedOutPanelHtml('Connect your brokerage to see your real portfolio.', 'Sign in, then connect Trading 212 or Alpaca with read access to stocks and shares bought.')}</div>`;
   }
   const connections = (state.cloud?.connections || []).filter((c) => c.status !== 'revoked' && (c.scopes || []).includes('read_portfolio'));
   if (!connections.length) {
-    return `<div class="view"><h1>Portfolio</h1>
+    return `<div class="view portfolio-view"><h1>Portfolio</h1>
       <section class="panel"><div class="panel-head"><h3>No broker connected</h3></div><div class="panel-body">
         <p class="muted-line">Connect a trading platform with read access to stocks and shares bought. Portfolio then shows your actual holdings, cash, buying power and profit or loss, and suggested actions use those positions.</p>
         <div class="asst-actions"><a class="btn btn-primary btn-sm" href="#/settings">Connect a broker</a></div>
@@ -1754,12 +1817,38 @@ function viewPortfolio() {
     </div>`;
   }
   const latest = connections.reduce((max, c) => Math.max(max, c.last_synced_at ? new Date(c.last_synced_at).getTime() : 0), 0);
-  return `<div class="view">
-    <div class="view-head"><div><h1>Portfolio</h1><p class="view-sub">Actual holdings and account data from your connected brokers.</p></div>
-      <div class="view-actions"><button class="btn btn-sm" type="button" id="portfolio-refresh">Refresh</button></div>
+  const currency = accountOf(connections[0]).currency;
+  const same = connections.filter((c) => accountOf(c).currency === currency);
+  const equities = same.map((c) => accountOf(c).equity);
+  const holdings = same.reduce((t, c) => t + cloud.positionsFor(c.id).reduce((u, p) => u + holdingValue(p), 0), 0);
+  const total = equities.every(Number.isFinite) && equities.length ? equities.reduce((t, v) => t + v, 0) : holdings;
+  const pl = same.reduce((t, c) => t + (accountOf(c).unrealizedPl || 0), 0);
+  const dayPl = same.reduce((t, c) => t + (accountOf(c).dayPl || 0), 0);
+  const hasDay = same.some((c) => Number.isFinite(accountOf(c).dayPl));
+  const slices = portfolioSlices(connections, currency);
+  const sliceTotal = slices.reduce((t, sl) => t + sl.value, 0);
+  const engineOn = cloud.tradingConnections().some((c) => ['ask', 'full'].includes(c.autotrade_mode));
+  return `<div class="view portfolio-view">
+    <div class="pf-hero">
+      <p class="pf-kicker">Account value</p>
+      <h1 class="pf-total">${moneyOf(total, currency)}</h1>
+      <div class="pf-sub">
+        ${hasDay ? `<span class="${dayPl > 0 ? 'up' : dayPl < 0 ? 'down' : ''}">${dayPl > 0 ? '+' : ''}${moneyOf(dayPl, currency)} today</span>` : ''}
+        <span class="${pl > 0 ? 'up' : pl < 0 ? 'down' : ''}">${pl > 0 ? '+' : ''}${moneyOf(pl, currency)} open P/L</span>
+        <span>${state.cloud.positions.length} ${state.cloud.positions.length === 1 ? 'position' : 'positions'} · ${connections.length} ${connections.length === 1 ? 'account' : 'accounts'}</span>
+        ${engineOn ? '<span class="pf-engine">Engine running</span>' : ''}
+      </div>
+      <div class="pf-actions">
+        <button class="btn btn-sm" type="button" id="portfolio-refresh">Refresh</button>
+        ${latest ? `<span class="panel-meta">Synced ${esc(timeAgo(new Date(latest).toISOString()))}</span>` : ''}
+      </div>
     </div>
-    ${latest ? `<p class="panel-meta portfolio-sync">Last broker sync ${esc(timeAgo(new Date(latest).toISOString()))}. ${state.cloud.positions.length} open ${state.cloud.positions.length === 1 ? 'position' : 'positions'} across ${connections.length} ${connections.length === 1 ? 'account' : 'accounts'}.</p>` : ''}
-    ${connections.map(portfolioAccountHtml).join('<hr class="div" />')}
+    <hr class="div" />
+    ${sectionHtml('allocation', { title: 'Allocation' }, slices.length ? allocationHtml(slices, currency, sliceTotal) : '<p class="muted-line">Nothing to chart yet. Allocation appears once the broker reports holdings.</p>')}
+    <hr class="div" />
+    ${sectionHtml('holdings', { title: 'Holdings' }, connections.map(portfolioAccountHtml).join(''))}
+    <hr class="div" />
+    ${sectionHtml('activity', { title: 'Engine activity' }, `<div id="trade-feed">${recentTradesHtml()}</div>`)}
     <p class="fine-print">Values come from the broker and its cached snapshot, which may lag the live market. Nothing here is investment advice.</p>
   </div>`;
 }
@@ -2210,7 +2299,7 @@ function mountBrokerSettings() {
     if (next === 'full') {
       openConfirmSheet({
         title: 'Turn on full automation?',
-        body: 'Qualifying orders will be placed automatically, without a per-trade approval, within your order size, daily trade, stop-loss, confidence and score limits. The configured AI reviewer must approve every automated order. You can switch this off at any time.',
+        body: 'Qualifying orders will be placed automatically, without a per-trade approval, within your order size, daily trade, stop-loss, confidence and score limits. The on-device risk engine must approve every automated order. You can switch this off at any time.',
         confirmLabel: 'Enable full automation',
         tone: 'down',
         onConfirm: async () => {
@@ -2414,7 +2503,7 @@ function approvalsHtml(showHead = true) {
           ${Number.isFinite(Number(p.score)) ? `<span>Score ${Math.round(Number(p.score))}</span>` : ''}
           ${p.sector ? `<span>${esc(p.sector)}</span>` : ''}
         </div>
-        ${review?.decision ? `<p class="approval-review" data-tone="${review.decision === 'approve' ? 'up' : 'down'}">AI ${review.decision === 'approve' ? 'approved' : 'rejected'}${review.reason ? ` · ${esc(review.reason)}` : ''}${Number.isFinite(Number(review.confidence)) ? ` · ${Math.round(Number(review.confidence))}%` : ''}</p>` : ''}
+        ${review?.decision ? `<p class="approval-review" data-tone="${review.decision === 'approve' ? 'up' : 'down'}">Risk engine ${review.decision === 'approve' ? 'approved' : 'rejected'}${review.reason ? ` · ${esc(review.reason)}` : ''}${Number.isFinite(Number(review.confidence)) ? ` · ${Math.round(Number(review.confidence))}%` : ''}</p>` : ''}
         <div class="approval-actions">
           <button class="btn btn-sm btn-primary" type="button" data-approve="${esc(p.id)}">Approve and place</button>
           <button class="btn btn-sm" type="button" data-reject="${esc(p.id)}">Dismiss</button>
@@ -2443,18 +2532,8 @@ function mountApprovals() {
     btn.addEventListener('click', () => {
       const proposal = cloud.pendingProposals().find((p) => p.id === btn.dataset.approve);
       if (!proposal) return;
-      openConfirmSheet({
-        title: `Place ${proposal.side} order for ${proposal.symbol}?`,
-        body: `${proposal.quantity} ${Number(proposal.quantity) === 1 ? 'share' : 'shares'} at market${Number.isFinite(Number(proposal.stop_price)) ? `, protective stop at $${fmtPrice(Number(proposal.stop_price))}` : ''}. This sends a live order to ${(state.cloud?.connections || []).find((c) => c.id === proposal.connection_id)?.label || 'your broker'}.`,
-        confirmLabel: 'Place order',
-        tone: 'down',
-        onConfirm: async () => {
-          const result = await cloud.executeProposal(proposal.id);
-          toast(`Order sent for ${proposal.symbol}`);
-          if (result?.warning) toast(result.warning.slice(0, 160), 'default');
-          refreshApprovals();
-        },
-      });
+      shownApprovals.delete(proposal.id);
+      showApprovalPopup(proposal);
     });
   });
   $$('[data-reject]').forEach((btn) => {
@@ -2474,83 +2553,138 @@ function mountApprovals() {
   });
 }
 
-async function reviewTradePlan(plan) {
-  if (!hasAssistant()) return null;
-  const s = stock(plan.symbol);
-  const a = analysis(plan.symbol);
-  if (!s || !a) return null;
+function reviewTradePlan(plan) {
   const connection = (state.cloud?.connections || []).find((c) => c.id === plan.connection_id);
-  const position = brokerPositionFor(state.cloud?.positions || [], plan.connection_id, plan.symbol);
-  const context = {
-    notional: planNotional(plan, s.price),
-    history: {
-      ret1m: s.ret1m,
-      ret3m: s.ret3m,
-      ret1y: s.ret1y,
-      rsi: a.indicators?.rsi,
-      volatility: a.indicators?.volatility,
-      atrPct: a.indicators?.atrPct,
-      signal: a.signal,
-    },
-    portfolio: {
-      broker: connection?.label,
-      accountValue: accountOf(connection).equity,
-      buyingPower: accountOf(connection).buyingPower,
-      positionQuantity: position?.quantity || 0,
-      autotradeMode: connection?.autotrade_mode,
-    },
-    newsTone: newsTone(plan.symbol, s.name),
-  };
-  try {
-    const text = await askZai({ messages: tradeReviewMessages(plan, context), timeout: 30000, thinking: 'off' });
-    return parseTradeReview(text);
-  } catch { return null; }
+  const s = stock(plan.symbol);
+  const positions = cloud.positionsFor(plan.connection_id).map((p) => ({ ...p, sector: p.sector || stock(p.symbol)?.sector || null }));
+  return reviewTrade(plan, {
+    stock: s,
+    analysis: analysis(plan.symbol),
+    connection,
+    positions,
+    tone: s ? newsTone(plan.symbol, s.name) : null,
+    tradesToday: proposalsTodayFor(plan.connection_id),
+  });
 }
 
-function openQueueSheet(plan) {
-  const s = stock(plan.symbol);
-  if (!s) return;
-  document.querySelector('.sheet-backdrop')?.remove();
+/* ------------------------------------------------------------------ */
+/* Trade pop-ups                                                      */
+/* ------------------------------------------------------------------ */
+
+const DECLINE_KEY = 'finanx.declined.v1';
+function declinedRecently(symbol, connectionId) {
+  try {
+    const map = JSON.parse(localStorage.getItem(DECLINE_KEY) || '{}');
+    return Date.now() - Number(map[`${connectionId}:${symbol}`] || 0) < 24 * 60 * 60 * 1000;
+  } catch { return false; }
+}
+function rememberDecline(symbol, connectionId) {
+  try {
+    const map = JSON.parse(localStorage.getItem(DECLINE_KEY) || '{}');
+    map[`${connectionId}:${symbol}`] = Date.now();
+    for (const k of Object.keys(map)) if (Date.now() - map[k] > 3 * 864e5) delete map[k];
+    localStorage.setItem(DECLINE_KEY, JSON.stringify(map));
+  } catch { /* storage may be unavailable */ }
+}
+
+function tradeFacts(p) {
+  const s = stock(p.symbol);
+  const connection = (state.cloud?.connections || []).find((c) => c.id === p.connection_id);
+  const currency = accountOf(connection).currency;
+  const notional = planNotional(p, s?.price);
+  return `<div class="plan-grid">
+    <div><span>Order</span><strong>Market · ${esc(p.side)}</strong></div>
+    <div><span>Quantity</span><strong class="num">${esc(String(+Number(p.quantity).toFixed(4)))}</strong></div>
+    ${notional ? `<div><span>Value</span><strong class="num">${moneyOf(notional, currency)}</strong></div>` : ''}
+    ${Number.isFinite(Number(p.stop_price)) ? `<div><span>Stop loss</span><strong class="num">$${fmtPrice(Number(p.stop_price))}</strong></div>` : ''}
+    ${Number.isFinite(Number(p.confidence)) ? `<div><span>Confidence</span><strong class="num">${Math.round(Number(p.confidence))}%</strong></div>` : ''}
+    ${Number.isFinite(Number(p.score)) ? `<div><span>Score</span><strong class="num">${Math.round(Number(p.score))}</strong></div>` : ''}
+  </div>`;
+}
+
+/** Shown after the engine has placed an order on its own. */
+function openTradeNotice(p, { ok = true, message = '' } = {}) {
   const wrap = document.createElement('div');
-  wrap.className = 'sheet-backdrop';
-  wrap.innerHTML = `<div class="sheet sheet-wide" role="dialog" aria-modal="true" aria-label="Queue trade ${esc(plan.symbol)}">
-    <div class="sheet-head"><div><h3>${esc(plan.side === 'buy' ? 'Buy' : 'Sell')} ${esc(String(plan.quantity))} ${esc(plan.symbol)}</h3><p class="muted-line">${esc(s.name)} · $${fmtPrice(s.price)} · ${esc(plan.label)}</p></div></div>
-    <div class="plan-grid">
-      <div><span>Order</span><strong>Market · ${esc(plan.side)}</strong></div>
-      <div><span>Notional</span><strong class="num">${moneyOf(planNotional(plan, s.price), accountOf((state.cloud?.connections || []).find((c) => c.id === plan.connection_id)).currency)}</strong></div>
-      ${plan.stop_price ? `<div><span>Stop loss</span><strong class="num">$${fmtPrice(plan.stop_price)}</strong></div>` : ''}
-      ${plan.take_profit ? `<div><span>Forecast target</span><strong class="num">$${fmtPrice(plan.take_profit)}</strong></div>` : ''}
-      <div><span>Horizon</span><strong>${plan.time_horizon} days</strong></div>
-      <div><span>Confidence</span><strong>${Math.round(plan.confidence || 0)}%</strong></div>
-      <div><span>Score</span><strong>${Math.round(plan.score || 0)}</strong></div>
+  wrap.className = 'sheet-backdrop trade-popup';
+  wrap.innerHTML = `<div class="sheet confirm-sheet" role="dialog" aria-modal="true" aria-label="Trade ${ok ? 'placed' : 'failed'}">
+    <div class="trade-pop-head" data-tone="${ok ? (p.side === 'buy' ? 'up' : 'down') : 'down'}">
+      <span class="trade-pop-kicker">${ok ? 'Order placed automatically' : 'Automated order failed'}</span>
+      <h3>${esc(p.side === 'buy' ? 'Bought' : 'Sold')} ${esc(String(+Number(p.quantity).toFixed(4)))} ${esc(p.symbol)}</h3>
     </div>
-    <p class="approval-reason">${esc(plan.rationale)}</p>
-    <p class="asst-test-result" id="queue-status" role="status" aria-live="polite"></p>
-    <div class="sheet-actions">
-      <button class="btn" type="button" data-cancel>Cancel</button>
-      <button class="btn btn-primary" type="button" data-queue>Queue for approval</button>
-    </div>
+    ${ok ? tradeFacts(p) : ''}
+    <p class="confirm-copy">${esc(ok ? (p.rationale || '') : message)}</p>
+    ${ok && p.ai_review?.reason ? `<p class="approval-review" data-tone="up">Risk engine · ${esc(p.ai_review.reason)}${Number.isFinite(Number(p.ai_review.confidence)) ? ` · ${Math.round(Number(p.ai_review.confidence))}%` : ''}</p>` : ''}
+    <div class="sheet-actions"><a class="btn" href="#/portfolio" data-close>View portfolio</a><button class="btn btn-primary" type="button" data-close>Done</button></div>
   </div>`;
   document.body.appendChild(wrap);
   const close = () => wrap.remove();
-  wrap.addEventListener('click', (e) => { if (e.target === wrap) close(); });
-  wrap.querySelector('[data-cancel]').addEventListener('click', close);
-  wrap.querySelector('[data-queue]').addEventListener('click', async (e) => {
+  wrap.addEventListener('click', (e) => { if (e.target === wrap || e.target.closest('[data-close]')) close(); });
+  setTimeout(() => { if (wrap.isConnected) close(); }, 20000);
+}
+
+const shownApprovals = new Set();
+const approvalQueue = [];
+let approvalOpen = false;
+
+/** Ask-first mode: one tap approves and places the order, one tap declines. */
+function showApprovalPopup(proposal) {
+  if (!proposal || shownApprovals.has(proposal.id)) return;
+  shownApprovals.add(proposal.id);
+  approvalQueue.push(proposal);
+  drainApprovals();
+}
+
+function drainApprovals() {
+  if (approvalOpen) return;
+  const p = approvalQueue.shift();
+  if (!p) return;
+  if (!cloud.pendingProposals().some((x) => x.id === p.id)) { drainApprovals(); return; }
+  approvalOpen = true;
+  const connection = (state.cloud?.connections || []).find((c) => c.id === p.connection_id);
+  const wrap = document.createElement('div');
+  wrap.className = 'sheet-backdrop trade-popup';
+  wrap.innerHTML = `<div class="sheet confirm-sheet" role="dialog" aria-modal="true" aria-label="Approve trade">
+    <div class="trade-pop-head" data-tone="${p.side === 'buy' ? 'up' : 'down'}">
+      <span class="trade-pop-kicker">Trade ready · ${esc(connection?.label || 'Broker')}</span>
+      <h3>${esc(p.side === 'buy' ? 'Buy' : 'Sell')} ${esc(String(+Number(p.quantity).toFixed(4)))} ${esc(p.symbol)}</h3>
+    </div>
+    ${tradeFacts(p)}
+    <p class="confirm-copy">${esc(p.rationale || '')}</p>
+    ${p.ai_review?.reason ? `<p class="approval-review" data-tone="up">Risk engine · ${esc(p.ai_review.reason)}${Number.isFinite(Number(p.ai_review.confidence)) ? ` · ${Math.round(Number(p.ai_review.confidence))}%` : ''}</p>` : ''}
+    <p class="asst-test-result" data-status role="status" aria-live="polite"></p>
+    <div class="sheet-actions">
+      <button class="btn" type="button" data-decline>Decline</button>
+      <button class="btn btn-primary" type="button" data-accept>Approve and place</button>
+    </div>
+  </div>`;
+  document.body.appendChild(wrap);
+  const status = wrap.querySelector('[data-status]');
+  const finish = () => { wrap.remove(); approvalOpen = false; refreshApprovals(); setTimeout(drainApprovals, 250); };
+  wrap.querySelector('[data-decline]').addEventListener('click', async (e) => {
+    e.currentTarget.disabled = true;
+    rememberDecline(p.symbol, p.connection_id);
+    try { await cloud.deleteProposal(p.id); } catch { /* it will be offered again only after a refresh */ }
+    finish();
+  });
+  wrap.querySelector('[data-accept]').addEventListener('click', async (e) => {
     const btn = e.currentTarget;
-    const status = wrap.querySelector('#queue-status');
     btn.disabled = true;
+    wrap.querySelector('[data-decline]').disabled = true;
     status.dataset.tone = '';
-    status.textContent = hasAssistant() ? 'Asking the AI reviewer…' : 'Building the proposal…';
+    status.textContent = 'Placing order…';
     try {
-      const review = await reviewTradePlan(plan);
-      await cloud.createProposal({ ...plan, ai_review: review });
-      close();
-      toast(`${plan.symbol} trade queued for approval`);
+      const result = await cloud.executeProposal(p.id);
+      wrap.remove();
+      approvalOpen = false;
+      openTradeNotice(p);
+      if (result?.warning) toast(String(result.warning).slice(0, 160));
       refreshApprovals();
+      setTimeout(drainApprovals, 400);
     } catch (error) {
       status.dataset.tone = 'down';
       status.textContent = String(error.message || error).slice(0, 200);
       btn.disabled = false;
+      wrap.querySelector('[data-decline]').disabled = false;
     }
   });
 }
@@ -2559,25 +2693,34 @@ function openQueueSheet(plan) {
 /* Autotrading engine                                                 */
 /* ------------------------------------------------------------------ */
 
+const ENGINE_INTERVAL = 2 * 60 * 1000;
+
 function scheduleAutotrade() {
   if (!state.cloud?.signedIn) {
     clearInterval(state.autotradeTimer);
     state.autotradeTimer = null;
     return;
   }
+  // Anything still waiting from an earlier session is offered straight away.
+  cloud.pendingProposals().forEach(showApprovalPopup);
   if (state.autotradeTimer) return;
-  setTimeout(runAutotrade, 6000);
-  state.autotradeTimer = setInterval(runAutotrade, 15 * 60 * 1000);
+  setTimeout(runAutotrade, 3000);
+  state.autotradeTimer = setInterval(runAutotrade, ENGINE_INTERVAL);
 }
 
 function proposalsTodayFor(connectionId) {
   const start = new Date();
   start.setHours(0, 0, 0, 0);
   return (state.cloud?.proposals || []).filter((p) => p.connection_id === connectionId
-    && ['pending', 'submitted', 'filled'].includes(p.status)
+    && ['submitted', 'filled'].includes(p.status)
     && new Date(p.created_at).getTime() >= start.getTime()).length;
 }
 
+/**
+ * One engine pass. It ranks every suggestion for each trading connection,
+ * runs the local risk review (instant) and acts on the best ones: places
+ * them in full mode, pops up an approval in ask mode.
+ */
 async function runAutotrade() {
   if (state.autotradeBusy || !state.index || !state.cloud?.signedIn) return;
   if (!marketSession().open) return;
@@ -2585,20 +2728,26 @@ async function runAutotrade() {
   if (!connections.length) return;
   state.autotradeBusy = true;
   try {
+    const positions = state.cloud?.positions || [];
     const rows = suggestActions({
       stocks: state.index.stocks,
       analysisOf: analysis,
       newsItems: newsItems(),
       watch: [...state.watch],
-      limit: 4,
-      positionMap: positionsMap(state.cloud?.positions || []),
+      limit: 8,
+      positionMap: positionsMap(positions),
     });
     for (const connection of connections) {
       const risk = riskOf(connection);
-      if (proposalsTodayFor(connection.id) >= Number(risk.maxDailyTrades || DEFAULT_RISK.maxDailyTrades)) continue;
       const account = accountOf(connection);
+      let budget = Number(account.buyingPower);
+      let placed = 0;
+      const pending = cloud.pendingProposals().filter((p) => p.connection_id === connection.id);
       for (const suggestion of rows) {
-        if (state.cloud?.proposals?.some((p) => p.symbol === suggestion.symbol
+        const used = proposalsTodayFor(connection.id) + (connection.autotrade_mode === 'ask' ? pending.length + placed : 0);
+        if (used >= Number(risk.maxDailyTrades)) break;
+        if (declinedRecently(suggestion.symbol, connection.id)) continue;
+        if ((state.cloud?.proposals || []).some((p) => p.symbol === suggestion.symbol
           && p.connection_id === connection.id
           && Date.now() - new Date(p.created_at).getTime() < 24 * 60 * 60 * 1000)) continue;
         const plan = buildTradePlan({
@@ -2606,34 +2755,32 @@ async function runAutotrade() {
           stock: stock(suggestion.symbol),
           analysis: analysis(suggestion.symbol),
           connection,
-          brokerPosition: brokerPositionFor(state.cloud?.positions || [], connection.id, suggestion.symbol),
-          buyingPower: account.buyingPower,
+          brokerPosition: brokerPositionFor(positions, connection.id, suggestion.symbol),
+          buyingPower: Number.isFinite(budget) ? budget : account.buyingPower,
         });
         if (!plan) continue;
-        if (Number.isFinite(plan.confidence) && plan.confidence < Number(risk.minConfidence)) continue;
-        if (Number.isFinite(plan.score) && plan.score < Number(risk.minScore)) continue;
-        const review = await reviewTradePlan(plan);
-        if (connection.autotrade_mode === 'full') {
-          // Full automation only proceeds with an explicit AI approval. If the
-          // reviewer is unavailable, the order waits rather than guessing.
-          if (review?.decision !== 'approve') continue;
-        }
+        const review = reviewTradePlan(plan);
+        if (review.decision !== 'approve') continue;
         const created = await cloud.createProposal({ ...plan, ai_review: review });
-        if (connection.autotrade_mode === 'full' && created?.id) {
+        if (!created?.id) continue;
+        if (plan.side === 'buy' && Number.isFinite(budget)) budget -= plan.quantity * (stock(plan.symbol)?.price || 0);
+        placed += 1;
+        if (connection.autotrade_mode === 'full') {
           try {
-            await cloud.executeProposal(created.id);
-            toast(`Automated order sent for ${plan.symbol}`);
+            const result = await cloud.executeProposal(created.id);
+            openTradeNotice({ ...plan, ...created, ai_review: review });
+            if (result?.warning) toast(String(result.warning).slice(0, 160));
           } catch (error) {
-            toast(`Automated ${plan.symbol} order failed: ${String(error.message || error).slice(0, 100)}`, 'down');
+            openTradeNotice(plan, { ok: false, message: `The ${plan.symbol} order was not placed: ${String(error.message || error).slice(0, 160)}` });
           }
         } else {
-          toast(`${plan.symbol} trade queued for approval`);
+          showApprovalPopup({ ...plan, ...created, ai_review: review });
         }
         refreshApprovals();
-        break; // one new proposal per connection per review cycle
+        if (placed >= 3) break;
       }
     }
-  } catch { /* a background review must never break the app */ }
+  } catch { /* a background pass must never break the app */ }
   finally { state.autotradeBusy = false; }
 }
 
@@ -2649,7 +2796,7 @@ function viewSettings() {
 
 
     ${sectionHtml('account', { title: 'Account' }, `<div id="account-panel">${accountPanelHtml()}</div>`)}
-
+    <hr class="div" />
     ${sectionHtml('appearance', { title: 'Appearance' }, `
     <section class="panel">
       <div class="panel-head"><h3>Colour theme</h3></div>
@@ -2669,11 +2816,11 @@ function viewSettings() {
         </div>
       </div>
     </section>`)}
-
+    <hr class="div" />
     ${sectionHtml('assistant', { title: 'Assistant' }, `<div class="asst-settings" id="asst-settings">${assistantSettingsHtml()}</div>`)}
-
+    <hr class="div" />
     ${sectionHtml('brokers', { title: 'Brokers and autotrading' }, `<div id="broker-settings">${brokerSettingsHtml()}</div>`)}
-
+    <hr class="div" />
     ${sectionHtml('cache', { title: 'Cached forecasts' }, `
     <section class="panel">
       <div class="panel-head">
@@ -2701,14 +2848,14 @@ function viewSettings() {
         </div>
       </div>
     </section>`)}
-
+    <hr class="div" />
     ${sectionHtml('offline', { title: 'Offline and install' }, `
     <section class="panel">
       <div class="panel-head"><h3>Progressive web app</h3></div>
       <div class="panel-body">
       </div>
     </section>`)}
-
+    <hr class="div" />
     ${sectionHtml('about', { title: 'About' }, `
     <section class="panel">
       <div class="panel-head"><h3>Legal and background</h3><span class="panel-meta">last updated ${esc(UPDATED)}</span></div>

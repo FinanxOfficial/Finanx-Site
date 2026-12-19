@@ -1743,3 +1743,74 @@ hr.mini-div { background: var(--divider) !important; }
 /* Sheets keep their content inside the viewport, including narrow screens. */
 .sheet { grid-template-columns: minmax(0, 1fr); }
 .field-row { grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); }
+
+/* ==========================================================================
+   Portfolio hero, allocation, trade pop-ups and section hierarchy.
+   Same rule system as Home: strong 2px rule between major sections, hairlines
+   inside them, one typeface for every number.
+   ========================================================================== */
+.portfolio-view, .portfolio-view .num, .portfolio-view .mono, .portfolio-view .stat dd,
+.portfolio-view .data-table td, .portfolio-view .data-table th {
+  font-family: var(--font-body);
+  font-variant-numeric: tabular-nums lining-nums;
+}
+.pf-hero { padding-bottom: var(--space-6); }
+.pf-kicker { margin: 0 0 var(--space-2); color: var(--text-faint); font-size: var(--text-xs); letter-spacing: 0.08em; text-transform: uppercase; }
+.view h1.pf-total {
+  margin: 0; font-family: var(--font-body); font-weight: 700;
+  font-size: clamp(2.75rem, 9vw, 5rem); line-height: 1; letter-spacing: -0.045em;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+.pf-sub { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); margin-top: var(--space-4); color: var(--text-muted); font-size: var(--text-sm); }
+.pf-sub .up { color: var(--up); } .pf-sub .down { color: var(--down); }
+.pf-engine { color: var(--primary); }
+.pf-engine::before { content: ''; display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: var(--primary); animation: pf-pulse 1.8s ease-in-out infinite; }
+@keyframes pf-pulse { 50% { opacity: 0.25; } }
+.pf-actions { display: flex; align-items: center; gap: var(--space-3); margin-top: var(--space-4); }
+
+.alloc { display: grid; gap: var(--space-6); align-items: center; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 760px) { .alloc { grid-template-columns: 260px minmax(0, 1fr); gap: var(--space-8); } }
+.pie { position: relative; width: min(260px, 100%); aspect-ratio: 1; margin-inline: auto; }
+.pie svg { width: 100%; height: 100%; display: block; }
+.pie-arc { transition: stroke-width 0.2s ease, opacity 0.2s ease; animation: pie-in 0.9s cubic-bezier(.2,.7,.2,1) both; }
+@keyframes pie-in { from { stroke-dasharray: 0 999; } }
+.pie:hover .pie-arc { opacity: 0.45; }
+.pie .pie-arc:hover { opacity: 1; stroke-width: 30; }
+.pie-center { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; pointer-events: none; padding: 0 22%; }
+.pie-center span { color: var(--text-faint); font-size: var(--text-xs); }
+.pie-center strong { font-size: var(--text-lg); font-weight: 600; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+.pie-legend { list-style: none; margin: 0; padding: 0; min-width: 0; }
+.pie-legend li { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto auto; align-items: center; gap: var(--space-3); padding: var(--space-3) 0; border-top: 1px solid var(--faint-2); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.pie-legend li:first-child { border-top: 0; }
+.pie-legend i { width: 10px; height: 10px; border-radius: 3px; }
+.pl-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pl-pct { color: var(--text-muted); min-width: 3.5em; text-align: right; }
+.pl-val { min-width: 6.5em; text-align: right; color: var(--text-faint); }
+@media (max-width: 520px) { .pl-val { display: none; } }
+
+.portfolio-account + .portfolio-account { margin-top: var(--space-6); padding-top: var(--space-5); border-top: 1px solid var(--faint-2); }
+.portfolio-stats dd { font-size: var(--text-lg); font-weight: 600; }
+
+.trade-feed { list-style: none; margin: 0; padding: 0; }
+.trade-feed li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); padding: var(--space-3) 0; border-top: 1px solid var(--faint-2); font-size: var(--text-sm); }
+.trade-feed li:first-child { border-top: 0; }
+.tf-qty, .tf-status, .tf-time { color: var(--text-muted); }
+.tf-time { margin-left: auto; color: var(--text-faint); font-size: var(--text-xs); }
+
+/* Trade pop-ups sit above everything and slide in. */
+.trade-popup { z-index: 400; animation: pop-fade 0.18s ease both; }
+.trade-popup .sheet { animation: pop-rise 0.28s cubic-bezier(.2,.8,.2,1) both; }
+@keyframes pop-fade { from { opacity: 0; } }
+@keyframes pop-rise { from { transform: translateY(18px) scale(0.98); opacity: 0; } }
+.trade-pop-head { display: grid; gap: var(--space-1); padding-left: var(--space-3); border-left: 3px solid var(--faint); }
+.trade-pop-head[data-tone='up'] { border-color: var(--up); }
+.trade-pop-head[data-tone='down'] { border-color: var(--down); }
+.trade-pop-head h3 { margin: 0; font-size: var(--text-xl); letter-spacing: -0.03em; }
+.trade-pop-kicker { color: var(--text-faint); font-size: var(--text-xs); letter-spacing: 0.06em; text-transform: uppercase; }
+
+/* Settings: panels inside a section share one hairline rhythm, h3 under h2. */
+#sect-account, #sect-appearance, #sect-assistant, #sect-brokers, #sect-cache, #sect-offline, #sect-about { padding-block: var(--space-6); }
+.blk > .panel + .panel,
+#broker-settings > .panel + .panel,
+#asst-settings > .panel + .panel { margin-top: var(--space-5); padding-top: var(--space-5); border-top: 1px solid var(--faint-2); }
+.blk .panel-head h3 { font-size: var(--text-base); font-weight: 600; }
